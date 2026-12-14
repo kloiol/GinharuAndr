@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.GinharuVulkanPlayer" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#4A90E2</item>
+        <item name="colorPrimaryVariant">#2C5E9E</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="android:statusBarColor">#0D1321</item>
+        <item name="android:navigationBarColor">#0D1321</item>
+    </style>
+</resources>

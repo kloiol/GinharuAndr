@@ -1,10 +1,13 @@
 #include "vulkan_renderer.h"
+#include "siglus_key_finder.h"
 
 #include <jni.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
+#include <iomanip>
 #include <memory>
 #include <mutex>
+#include <sstream>
 
 #define LOG_TAG "GinharuJNI"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -90,7 +93,44 @@ Java_com_ginharu_vulkanplayer_VulkanNativeBridge_nativeNotifyGameConfig(
          modeChars ? modeChars : "xor");
     if (titleChars) env->ReleaseStringUTFChars(gameTitle, titleChars);
     if (modeChars) env->ReleaseStringUTFChars(encryptionMode, modeChars);
-    return env->NewStringUTF("Native Vulkan host ready for SiglusEngine runtime integration");
+    return env->NewStringUTF("Native Vulkan host ready");
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_ginharu_vulkanplayer_VulkanNativeBridge_nativeBruteForceGameexeKey(
+        JNIEnv* env, jobject /*thiz*/, jbyteArray gameexeBytes) {
+    if (!gameexeBytes) {
+        return env->NewStringUTF("ERR||Gameexe.dat byte array is null");
+    }
+
+    jsize len = env->GetArrayLength(gameexeBytes);
+    jbyte* raw = env->GetByteArrayElements(gameexeBytes, nullptr);
+    if (!raw || len <= 0) {
+        if (raw) env->ReleaseByteArrayElements(gameexeBytes, raw, JNI_ABORT);
+        return env->NewStringUTF("ERR||Empty Gameexe.dat buffer");
+    }
+
+    KeyRecoveryResult res = SiglusKeyFinder::bruteForceGameexe(
+        reinterpret_cast<const uint8_t*>(raw), static_cast<size_t>(len));
+    env->ReleaseByteArrayElements(gameexeBytes, raw, JNI_ABORT);
+
+    std::ostringstream hexKey;
+    hexKey << std::hex << std::uppercase << std::setfill('0');
+    for (size_t i = 0; i < res.key.size(); ++i) {
+        if (i > 0) hexKey << ",";
+        hexKey << "0x" << std::setw(2) << static_cast<int>(res.key[i]);
+    }
+
+    std::ostringstream payload;
+    payload << (res.verifiedLzss ? "OK" : "EST") << "|"
+            << hexKey.str() << "|"
+            << res.message;
+    if (!res.previewLine.empty()) {
+        payload << " | Preview: " << res.previewLine;
+    }
+
+    LOGI("Brute-force result: %s", payload.str().c_str());
+    return env->NewStringUTF(payload.str().c_str());
 }
 
 } // extern "C"

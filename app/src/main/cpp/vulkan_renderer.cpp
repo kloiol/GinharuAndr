@@ -47,9 +47,9 @@ bool VulkanRenderer::createInstance() {
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "GinharuVulkanPlayer";
-    appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
+    appInfo.applicationVersion = VK_MAKE_VERSION(3, 0, 0);
     appInfo.pEngineName = "SiglusVulkanScaffold";
-    appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
+    appInfo.engineVersion = VK_MAKE_VERSION(3, 0, 0);
     appInfo.apiVersion = VK_API_VERSION_1_1;
 
     const char* extensions[] = {
@@ -361,7 +361,6 @@ bool VulkanRenderer::renderFrame(float phase) {
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     vkBeginCommandBuffer(commandBuffer_, &beginInfo);
 
-    // Subtle silver-winter twilight pulse while awaiting SiglusEngine scene draw calls
     float pulse = 0.5f + 0.5f * std::sin(phase);
     VkClearValue clearColor{};
     clearColor.color.float32[0] = 0.07f + 0.04f * pulse;
@@ -379,7 +378,6 @@ bool VulkanRenderer::renderFrame(float phase) {
     rpBegin.pClearValues = &clearColor;
 
     vkCmdBeginRenderPass(commandBuffer_, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
-    // Future SiglusEngine sprite/CG/text Vulkan pipelines bind and draw here.
     vkCmdEndRenderPass(commandBuffer_);
     vkEndCommandBuffer(commandBuffer_);
 

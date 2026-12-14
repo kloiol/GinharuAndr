@@ -4,4 +4,5 @@
     <string name="status_initializing_vulkan">Initializing Vulkan 1.1 Surface...</string>
     <string name="status_select_folder">Select your legally owned Gin\'iro, Haruka (SiglusEngine) installed game directory.</string>
     <string name="button_select_game_folder">Select Game Directory</string>
+    <string name="button_bruteforce_key">Brute-Force Key</string>
 </resources>

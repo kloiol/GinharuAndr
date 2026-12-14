@@ -3,7 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val baseVersionCode = 300
 val buildRunNumber: Int = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+val computedVersionCode = baseVersionCode + buildRunNumber
 
 android {
     namespace = "com.ginharu.vulkanplayer"
@@ -14,8 +16,8 @@ android {
         applicationId = "com.ginharu.vulkanplayer"
         minSdk = 26
         targetSdk = 34
-        versionCode = buildRunNumber
-        versionName = "1.0.$buildRunNumber"
+        versionCode = computedVersionCode
+        versionName = "3.0.$buildRunNumber"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -23,7 +25,7 @@ android {
 
         externalNativeBuild {
             cmake {
-                cppFlags += listOf("-std=c++17", "-Wall", "-Wextra")
+                cppFlags += listOf("-std=c++17", "-O2", "-Wall", "-Wextra")
             }
         }
     }

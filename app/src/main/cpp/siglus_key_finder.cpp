@@ -16,10 +16,10 @@ uint32_t readU32LE(const uint8_t* p) {
            (static_cast<uint32_t>(p[3]) << 24);
 }
 
-int scorePlainByte(uint8_t b, bool expectHighUtf16Zero) {
-    if (b == 0x00) return expectHighUtf16Zero ? 8 : 2;
+int scorePlainByte(uint8_t b) {
+    if (b == 0x00) return 7;
     if (b == '\r' || b == '\n' || b == '\t' || b == ' ') return 3;
-    if (b >= 0x21 && b <= 0x7E) return expectHighUtf16Zero ? 1 : 4;
+    if (b >= 0x21 && b <= 0x7E) return 4;
     if (b == 0xFF || b == 0xFE) return 1;
     return -1;
 }
@@ -169,7 +169,7 @@ KeyRecoveryResult SiglusKeyFinder::bruteForceGameexe(const uint8_t* data, size_t
             }
             for (size_t pos = static_cast<size_t>(lane); pos < scanLimit; pos += 16) {
                 uint8_t dec = stage1[pos] ^ static_cast<uint8_t>(k);
-                score += scorePlainByte(dec, (pos & 1u) != 0);
+                score += scorePlainByte(dec);
             }
             scores.emplace_back(score, static_cast<uint8_t>(k));
         }

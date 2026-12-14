@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val baseVersionCode = 400
+val baseVersionCode = 500
 val buildRunNumber: Int = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
 val computedVersionCode = baseVersionCode + buildRunNumber
 
@@ -17,7 +17,7 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = computedVersionCode
-        versionName = "4.0.$buildRunNumber"
+        versionName = "5.0.$buildRunNumber"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

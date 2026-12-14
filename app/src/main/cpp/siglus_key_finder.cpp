@@ -107,7 +107,11 @@ bool SiglusKeyFinder::validateGameexeUtf16(
     return false;
 }
 
-KeyRecoveryResult SiglusKeyFinder::bruteForceGameexe(const uint8_t* data, size_t size) {
+KeyRecoveryResult SiglusKeyFinder::bruteForceGameexe(
+        const uint8_t* data,
+        size_t size,
+        const uint8_t* exeData,
+        size_t exeSize) {
     KeyRecoveryResult result;
     auto startClock = std::chrono::steady_clock::now();
 
@@ -117,7 +121,7 @@ KeyRecoveryResult SiglusKeyFinder::bruteForceGameexe(const uint8_t* data, size_t
     }
 
     if (!SIGLUS_BASE_KEY_LOADED) {
-        result.message = "SiglusEngine 256-byte base key table was not embedded during CI build.";
+        result.message = "SiglusEngine 256-byte base key table was not embedded.";
         return result;
     }
 
@@ -148,13 +152,70 @@ KeyRecoveryResult SiglusKeyFinder::bruteForceGameexe(const uint8_t* data, size_t
 
     // Exact recovery of key[0..3] from LZSS packed_size == payloadSize
     uint32_t expectedPacked = static_cast<uint32_t>(payloadSize);
-    std::array<uint8_t, 16> candidateKey{};
+    std::array<uint8_t, 4> exactPrefix{};
     for (int i = 0; i < 4; ++i) {
         uint8_t expectedByte = static_cast<uint8_t>((expectedPacked >> (i * 8)) & 0xFF);
-        candidateKey[i] = stage1[i] ^ expectedByte;
+        exactPrefix[i] = stage1[i] ^ expectedByte;
     }
 
-    // Frequency-score each remaining key byte (lanes 4..15)
+    auto testKey = [&](const std::array<uint8_t, 16>& testK, std::string& previewOut) -> bool {
+        if (testK[0] != exactPrefix[0] || testK[1] != exactPrefix[1] ||
+            testK[2] != exactPrefix[2] || testK[3] != exactPrefix[3]) {
+            return false;
+        }
+        std::vector<uint8_t> dec(payloadSize);
+        for (size_t i = 0; i < payloadSize; ++i) {
+            dec[i] = stage1[i] ^ testK[i & 0x0F];
+        }
+        std::vector<uint8_t> plain;
+        return decompressSiglusLzss(dec, plain) && validateGameexeUtf16(plain, previewOut);
+    };
+
+    // Tier 1: Test embedded public SiglusEngine key dictionary (exact 4-byte prefix + full LZSS verify)
+    for (size_t idx = 0; idx < SIGLUS_KNOWN_KEY_COUNT; ++idx) {
+        std::array<uint8_t, 16> candidate{};
+        std::memcpy(candidate.data(), SIGLUS_KNOWN_KEYS[idx], 16);
+        if (testKey(candidate, result.previewLine)) {
+            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - startClock).count();
+            result.success = true;
+            result.verifiedLzss = true;
+            result.key = candidate;
+            std::ostringstream oss;
+            oss << "Verified 16-byte key in " << elapsedMs << " ms (dictionary + LZSS/UTF-16LE OK)";
+            result.message = oss.str();
+            return result;
+        }
+    }
+
+    // Tier 2: Scan SiglusEngine.exe (if present in folder) for the exact 4-byte key prefix
+    if (exeData != nullptr && exeSize >= 16) {
+        for (size_t off = 0; off + 16 <= exeSize; ++off) {
+            if (exeData[off] == exactPrefix[0] &&
+                exeData[off + 1] == exactPrefix[1] &&
+                exeData[off + 2] == exactPrefix[2] &&
+                exeData[off + 3] == exactPrefix[3]) {
+                std::array<uint8_t, 16> candidate{};
+                std::memcpy(candidate.data(), exeData + off, 16);
+                if (testKey(candidate, result.previewLine)) {
+                    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - startClock).count();
+                    result.success = true;
+                    result.verifiedLzss = true;
+                    result.key = candidate;
+                    std::ostringstream oss;
+                    oss << "Verified 16-byte key from SiglusEngine.exe in " << elapsedMs << " ms (LZSS/UTF-16LE OK)";
+                    result.message = oss.str();
+                    return result;
+                }
+            }
+        }
+    }
+
+    // Tier 3: Statistical frequency recovery + single-lane refinement fallback
+    std::array<uint8_t, 16> candidateKey{};
+    for (int i = 0; i < 4; ++i) candidateKey[i] = exactPrefix[i];
+
     std::array<std::vector<std::pair<int, uint8_t>>, 16> laneCandidates;
     size_t scanLimit = std::min<size_t>(payloadSize, 16384);
 
@@ -163,7 +224,6 @@ KeyRecoveryResult SiglusKeyFinder::bruteForceGameexe(const uint8_t* data, size_t
         scores.reserve(256);
         for (int k = 0; k < 256; ++k) {
             int score = 0;
-            // For lane 7 (MSB of unpackedSize), unpackedSize < 16MB -> almost always 0x00
             if (lane == 7 && (stage1[7] ^ static_cast<uint8_t>(k)) == 0x00) {
                 score += 200;
             }
@@ -179,22 +239,11 @@ KeyRecoveryResult SiglusKeyFinder::bruteForceGameexe(const uint8_t* data, size_t
         candidateKey[lane] = laneCandidates[lane][0].second;
     }
 
-    auto testKey = [&](const std::array<uint8_t, 16>& testK, std::string& previewOut) -> bool {
-        std::vector<uint8_t> dec(payloadSize);
-        for (size_t i = 0; i < payloadSize; ++i) {
-            dec[i] = stage1[i] ^ testK[i & 0x0F];
-        }
-        std::vector<uint8_t> plain;
-        return decompressSiglusLzss(dec, plain) && validateGameexeUtf16(plain, previewOut);
-    };
-
-    // 1) Try top statistical candidate directly
     if (testKey(candidateKey, result.previewLine)) {
         result.success = true;
         result.verifiedLzss = true;
         result.key = candidateKey;
     } else {
-        // 2) Try single-lane and pair-lane refinements over top-4 candidates per lane
         bool found = false;
         for (int lane = 4; lane < 16 && !found; ++lane) {
             for (int r = 1; r < 6 && !found; ++r) {
@@ -217,9 +266,12 @@ KeyRecoveryResult SiglusKeyFinder::bruteForceGameexe(const uint8_t* data, size_t
     std::ostringstream oss;
     if (result.verifiedLzss) {
         oss << "Verified 16-byte key in " << elapsedMs << " ms (LZSS + UTF-16LE OK)";
+    } else if (exeData == nullptr || exeSize < 16) {
+        oss << "Key not in built-in list (" << elapsedMs
+            << " ms). Place SiglusEngine.exe in the game folder and retry for exact extraction.";
     } else {
-        oss << "Statistical key estimate computed in " << elapsedMs
-            << " ms (LZSS verification did not match; game may need SiglusExtract key.toml)";
+        oss << "No verified key match (" << elapsedMs
+            << " ms; Gameexe.dat may use a non-standard wrapper or key.toml is required).";
     }
     result.message = oss.str();
     return result;

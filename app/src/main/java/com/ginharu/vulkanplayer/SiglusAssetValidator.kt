@@ -4,15 +4,22 @@ import android.content.Context
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 
+data class G00FileRef(
+    val name: String,
+    val uri: Uri
+)
+
 data class SiglusDirectoryReport(
     val folderName: String,
     val hasGameexeDat: Boolean,
     val gameexeUri: Uri?,
     val exeUri: Uri?,
     val hasScenePck: Boolean,
+    val sceneUri: Uri?,
     val hasKeyToml: Boolean,
     val keyConfig: SiglusKeyConfig?,
-    val foundSubdirs: List<String>
+    val foundSubdirs: List<String>,
+    val g00Files: List<G00FileRef>
 ) {
     val isReadyForRuntime: Boolean
         get() = hasGameexeDat && hasScenePck
@@ -46,15 +53,40 @@ object SiglusAssetValidator {
             children.any { it.isDirectory && it.name.equals(dirName, ignoreCase = true) }
         }
 
+        // Index .g00 references directly from g00/ or bg/ without copying anything to app storage
+        val g00Dir = findIgnoreCase("g00") ?: findIgnoreCase("bg")
+        val g00Files = if (g00Dir != null && g00Dir.isDirectory) {
+            g00Dir.listFiles()
+                .asSequence()
+                .filter { it.isFile && (it.name?.endsWith(".g00", ignoreCase = true) == true) }
+                .map { G00FileRef(it.name ?: "image.g00", it.uri) }
+                .sortedWith(
+                    compareBy<G00FileRef> {
+                        val n = it.name.lowercase()
+                        when {
+                            n.startsWith("bg") -> 0
+                            n.startsWith("ev") || n.startsWith("cg") -> 1
+                            n.startsWith("title") -> 2
+                            else -> 3
+                        }
+                    }.thenBy { it.name.lowercase() }
+                )
+                .toList()
+        } else {
+            emptyList()
+        }
+
         return SiglusDirectoryReport(
             folderName = root.name ?: "Selected Folder",
             hasGameexeDat = gameexeFile != null,
             gameexeUri = gameexeFile?.uri,
             exeUri = exeFile?.uri,
             hasScenePck = sceneFile != null,
+            sceneUri = sceneFile?.uri,
             hasKeyToml = keyFile != null,
             keyConfig = keyConfig,
-            foundSubdirs = foundDirs
+            foundSubdirs = foundDirs,
+            g00Files = g00Files
         )
     }
 

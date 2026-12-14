@@ -1,6 +1,8 @@
 package com.ginharu.vulkanplayer
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -9,7 +11,9 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -19,15 +23,36 @@ import java.util.concurrent.Executors
 class MainActivity : AppCompatActivity() {
 
     private lateinit var vulkanView: VulkanSurfaceView
-    private lateinit var hudOverlay: View
+    private lateinit var topBar: View
+    private lateinit var dialogueBox: View
     private lateinit var vulkanStatusText: TextView
-    private lateinit var gameStatusText: TextView
+    private lateinit var sceneInfoText: TextView
+    private lateinit var dialogueText: TextView
     private lateinit var selectFolderButton: Button
     private lateinit var bruteForceButton: Button
+    private lateinit var prevBgButton: Button
+    private lateinit var nextBgButton: Button
+    private lateinit var prevSceneButton: Button
+    private lateinit var nextSceneButton: Button
 
     private val workerExecutor = Executors.newSingleThreadExecutor()
+    private val prefs by lazy { getSharedPreferences("ginharu_prefs", MODE_PRIVATE) }
+
     private var selectedTreeUri: Uri? = null
     private var lastReport: SiglusDirectoryReport? = null
+    private var sceneIndex: ScenePckIndex? = null
+    private var currentG00Idx: Int = 0
+    private var currentSceneIdx: Int = 0
+    private var currentLines: List<String> = emptyList()
+    private var currentLineIdx: Int = 0
+    private var vulkanReady: Boolean = false
+    private var appVersion: String = "6.0"
+
+    private val legacyStoragePermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        promptGameFolderIfMissing()
+    }
 
     private val folderPicker = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -35,8 +60,9 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             runCatching { contentResolver.takePersistableUriPermission(uri, flags) }
+            prefs.edit().putString(KEY_SAVED_TREE_URI, uri.toString()).apply()
             selectedTreeUri = uri
-            inspectSelectedGameFolder(uri)
+            loadGameDirectoryAsync(uri)
         }
     }
 
@@ -45,49 +71,64 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        appVersion = runCatching {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "6.0"
+        }.getOrDefault("6.0")
+
         vulkanView = findViewById(R.id.vulkanSurfaceView)
-        hudOverlay = findViewById(R.id.hudOverlay)
+        topBar = findViewById(R.id.topToolbar)
+        dialogueBox = findViewById(R.id.dialogueBox)
         vulkanStatusText = findViewById(R.id.vulkanStatusText)
-        gameStatusText = findViewById(R.id.gameStatusText)
+        sceneInfoText = findViewById(R.id.sceneInfoText)
+        dialogueText = findViewById(R.id.dialogueText)
         selectFolderButton = findViewById(R.id.selectFolderButton)
         bruteForceButton = findViewById(R.id.bruteForceKeyButton)
+        prevBgButton = findViewById(R.id.prevBgButton)
+        nextBgButton = findViewById(R.id.nextBgButton)
+        prevSceneButton = findViewById(R.id.prevSceneButton)
+        nextSceneButton = findViewById(R.id.nextSceneButton)
 
-        // Keep HUD text clear of the punch-hole camera cutout while Vulkan renders full edge-to-edge
-        val basePadH = (16 * resources.displayMetrics.density).toInt()
-        val basePadV = (14 * resources.displayMetrics.density).toInt()
-        ViewCompat.setOnApplyWindowInsetsListener(hudOverlay) { v, insets ->
+        val padH = (14 * resources.displayMetrics.density).toInt()
+        val padV = (10 * resources.displayMetrics.density).toInt()
+        ViewCompat.setOnApplyWindowInsetsListener(topBar) { v, insets ->
             val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
-            v.setPadding(
-                basePadH + cutout.left,
-                basePadV,
-                basePadH + cutout.right,
-                basePadV + cutout.bottom
-            )
+            v.setPadding(padH + cutout.left, padV + cutout.top, padH + cutout.right, padV)
+            insets
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(dialogueBox) { v, insets ->
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            v.setPadding(padH + cutout.left, padV, padH + cutout.right, padV + cutout.bottom)
             insets
         }
 
-        val appVersion = runCatching {
-            @Suppress("DEPRECATION")
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "5.0"
-        }.getOrDefault("5.0")
-
         vulkanView.onVulkanReady = { ok, info ->
+            vulkanReady = ok
             runOnUiThread {
                 vulkanStatusText.text = if (ok) {
-                    "v$appVersion | Vulkan Active: $info"
+                    "v$appVersion | Vulkan: $info"
                 } else {
-                    "v$appVersion | Vulkan Init Failed: $info"
+                    "v$appVersion | Vulkan Failed: $info"
+                }
+                if (ok && lastReport?.g00Files?.isNotEmpty() == true) {
+                    loadG00AtIndex(currentG00Idx)
                 }
             }
         }
 
-        selectFolderButton.setOnClickListener {
-            folderPicker.launch(null)
-        }
+        // Tap anywhere on the screen or dialogue box to advance dialogue
+        vulkanView.setOnClickListener { advanceDialogueLine() }
+        dialogueBox.setOnClickListener { advanceDialogueLine() }
 
-        bruteForceButton.setOnClickListener {
-            runKeyBruteForce()
-        }
+        selectFolderButton.setOnClickListener { folderPicker.launch(null) }
+        bruteForceButton.setOnClickListener { runKeyBruteForce() }
+        prevBgButton.setOnClickListener { stepG00(-1) }
+        nextBgButton.setOnClickListener { stepG00(+1) }
+        prevSceneButton.setOnClickListener { stepScene(-1) }
+        nextSceneButton.setOnClickListener { stepScene(+1) }
+
+        // Check permissions immediately on boot
+        requestBootPermissionsAndRestore()
     }
 
     override fun onResume() {
@@ -97,14 +138,47 @@ class MainActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
-            hideSystemBars()
-        }
+        if (hasFocus) hideSystemBars()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         workerExecutor.shutdownNow()
+    }
+
+    private fun requestBootPermissionsAndRestore() {
+        // On Android 8-12 (API <= 32), request READ_EXTERNAL_STORAGE on boot if not yet granted
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
+            val granted = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                legacyStoragePermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                return
+            }
+        }
+        promptGameFolderIfMissing()
+    }
+
+    private fun promptGameFolderIfMissing() {
+        val saved = prefs.getString(KEY_SAVED_TREE_URI, null)?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        val hasPersistedPerm = saved != null && contentResolver.persistedUriPermissions.any {
+            it.uri == saved && it.isReadPermission
+        }
+        if (saved != null && hasPersistedPerm) {
+            selectedTreeUri = saved
+            loadGameDirectoryAsync(saved)
+        } else {
+            AlertDialog.Builder(this)
+                .setTitle("Grant Game Folder Permission")
+                .setMessage(
+                    "Ginharu Vulkan streams Gameexe.dat, Scene.pck, and g00 images directly from your " +
+                    "installed game folder without copying files into app storage. Select your game folder to continue."
+                )
+                .setPositiveButton("Select Folder") { _, _ -> folderPicker.launch(null) }
+                .setNegativeButton("Later", null)
+                .show()
+        }
     }
 
     private fun applyEdgeToEdgeFullscreen() {
@@ -127,38 +201,154 @@ class MainActivity : AppCompatActivity() {
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
-    private fun inspectSelectedGameFolder(uri: Uri) {
-        val report = SiglusAssetValidator.inspectDirectory(this, uri)
-        lastReport = report
-        if (report == null) {
-            gameStatusText.text = "Unable to read selected directory."
-            bruteForceButton.isEnabled = false
-            return
+    private fun loadGameDirectoryAsync(uri: Uri) {
+        dialogueText.text = "Indexing game directory (streaming mode, zero local copy)..."
+        workerExecutor.execute {
+            val report = SiglusAssetValidator.inspectDirectory(this, uri)
+            lastReport = report
+            if (report == null) {
+                runOnUiThread {
+                    dialogueText.text = "Unable to read selected directory. Tap Folder to grant access again."
+                    setControlsEnabled(false, false, false)
+                }
+                return@execute
+            }
+
+            val idx = report.sceneUri?.let { ScenePckIndex.loadIndex(this, it) }
+            sceneIndex = idx
+            currentG00Idx = 0
+            currentSceneIdx = 0
+
+            runOnUiThread {
+                setControlsEnabled(
+                    canKey = report.hasGameexeDat,
+                    canBg = report.g00Files.isNotEmpty(),
+                    canScene = idx != null && idx.entries.isNotEmpty()
+                )
+                sceneInfoText.text = buildString {
+                    append(report.folderName)
+                    append(" | g00: ${report.g00Files.size}")
+                    append(" | Scenes: ${idx?.entries?.size ?: 0}")
+                }
+                if (report.g00Files.isNotEmpty() && vulkanReady) {
+                    loadG00AtIndex(0)
+                }
+                if (idx != null && idx.entries.isNotEmpty()) {
+                    loadSceneAtIndex(0, autoSkipEmpty = true)
+                } else {
+                    dialogueText.text = "Scene.pck not found or unreadable in ${report.folderName}."
+                }
+            }
         }
+    }
 
-        val encMode = report.keyConfig?.stringEncryption ?: "xor"
-        val keyState = when {
-            report.keyConfig?.keyBytes != null -> "16-byte key loaded"
-            report.hasKeyToml -> "key.toml found (invalid/empty key)"
-            else -> "not provided (tap Brute-Force Key)"
+    private fun setControlsEnabled(canKey: Boolean, canBg: Boolean, canScene: Boolean) {
+        bruteForceButton.isEnabled = canKey
+        prevBgButton.isEnabled = canBg
+        nextBgButton.isEnabled = canBg
+        prevSceneButton.isEnabled = canScene
+        nextSceneButton.isEnabled = canScene
+    }
+
+    private fun stepG00(delta: Int) {
+        val list = lastReport?.g00Files ?: return
+        if (list.isEmpty()) return
+        currentG00Idx = (currentG00Idx + delta + list.size) % list.size
+        loadG00AtIndex(currentG00Idx)
+    }
+
+    private fun loadG00AtIndex(index: Int) {
+        val list = lastReport?.g00Files ?: return
+        if (index !in list.indices) return
+        val ref = list[index]
+        workerExecutor.execute {
+            val bytes = runCatching {
+                contentResolver.openInputStream(ref.uri)?.use { it.readBytes() }
+            }.getOrNull()
+            val result = if (bytes != null && bytes.isNotEmpty()) {
+                VulkanNativeBridge.nativeLoadG00Image(bytes)
+            } else {
+                "ERR|Could not read ${ref.name}"
+            }
+            val parts = result.split("|", limit = 2)
+            val detail = parts.getOrNull(1) ?: result
+            runOnUiThread {
+                updateHeaderBanner(bgLabel = "${ref.name} [$detail]")
+            }
         }
+    }
 
-        val nativeAck = VulkanNativeBridge.nativeNotifyGameConfig(
-            gameTitle = report.folderName,
-            hasKeyToml = report.hasKeyToml,
-            encryptionMode = encMode
-        )
+    private fun stepScene(delta: Int) {
+        val idx = sceneIndex ?: return
+        if (idx.entries.isEmpty()) return
+        currentSceneIdx = (currentSceneIdx + delta + idx.entries.size) % idx.entries.size
+        loadSceneAtIndex(currentSceneIdx, autoSkipEmpty = false)
+    }
 
-        bruteForceButton.isEnabled = report.hasGameexeDat
+    private fun loadSceneAtIndex(startIndex: Int, autoSkipEmpty: Boolean) {
+        val idx = sceneIndex ?: return
+        val sceneUri = lastReport?.sceneUri ?: return
+        if (idx.entries.isEmpty()) return
 
-        val statusSummary = buildString {
-            appendLine("Folder: ${report.folderName}")
-            appendLine("Gameexe.dat: ${if (report.hasGameexeDat) "Found" else "Missing"} | Scene.pck: ${if (report.hasScenePck) "Found" else "Missing"}")
-            appendLine("key.toml: $keyState | String encryption: $encMode")
-            appendLine("Asset folders: ${if (report.foundSubdirs.isEmpty()) "None detected" else report.foundSubdirs.joinToString(", ")}")
-            append(if (report.isReadyForRuntime) "Status: Ready ($nativeAck)" else "Status: Missing required SiglusEngine data files.")
+        val keyBytes = lastReport?.keyConfig?.keyBytes
+        workerExecutor.execute {
+            var chosenIdx = startIndex
+            var decoded: List<String> = emptyList()
+            val maxProbe = if (autoSkipEmpty) minOf(idx.entries.size, 30) else 1
+
+            for (step in 0 until maxProbe) {
+                val tryIdx = (startIndex + step) % idx.entries.size
+                val chunk = ScenePckIndex.readSceneChunk(this, sceneUri, idx.entries[tryIdx])
+                if (chunk != null) {
+                    val lines = VulkanNativeBridge.nativeDecodeSceneChunk(
+                        chunk, keyBytes, idx.extraKeyUse
+                    ).toList()
+                    if (lines.isNotEmpty() || !autoSkipEmpty) {
+                        chosenIdx = tryIdx
+                        decoded = lines
+                        break
+                    }
+                }
+            }
+
+            currentSceneIdx = chosenIdx
+            currentLines = decoded
+            currentLineIdx = 0
+            val sceneName = idx.entries[chosenIdx].name
+
+            runOnUiThread {
+                if (currentLines.isEmpty()) {
+                    dialogueText.text = "[$sceneName] No dialogue lines in this scene. Tap Next Scene."
+                } else {
+                    dialogueText.text = currentLines[0]
+                }
+                updateHeaderBanner(sceneLabel = "$sceneName (${if (currentLines.isEmpty()) 0 else 1}/${currentLines.size})")
+            }
         }
-        gameStatusText.text = statusSummary
+    }
+
+    private fun advanceDialogueLine() {
+        if (currentLines.isEmpty()) return
+        if (currentLineIdx + 1 < currentLines.size) {
+            currentLineIdx++
+            dialogueText.text = currentLines[currentLineIdx]
+            val name = sceneIndex?.entries?.getOrNull(currentSceneIdx)?.name ?: "scene"
+            updateHeaderBanner(sceneLabel = "$name (${currentLineIdx + 1}/${currentLines.size})")
+        } else {
+            stepScene(+1)
+        }
+    }
+
+    private var lastBgLabel: String = ""
+    private var lastSceneLabel: String = ""
+
+    private fun updateHeaderBanner(bgLabel: String? = null, sceneLabel: String? = null) {
+        if (bgLabel != null) lastBgLabel = bgLabel
+        if (sceneLabel != null) lastSceneLabel = sceneLabel
+        val parts = listOf(lastSceneLabel, lastBgLabel).filter { it.isNotBlank() }
+        if (parts.isNotEmpty()) {
+            sceneInfoText.text = parts.joinToString("  •  ")
+        }
     }
 
     private fun runKeyBruteForce() {
@@ -166,7 +356,7 @@ class MainActivity : AppCompatActivity() {
         val gameexeUri = lastReport?.gameexeUri ?: return
 
         bruteForceButton.isEnabled = false
-        gameStatusText.text = "Running native C++ 16-byte key brute-force on Gameexe.dat..."
+        dialogueText.text = "Running native C++ 16-byte key recovery on Gameexe.dat..."
 
         workerExecutor.execute {
             val bytes = runCatching {
@@ -175,7 +365,7 @@ class MainActivity : AppCompatActivity() {
 
             if (bytes == null || bytes.isEmpty()) {
                 runOnUiThread {
-                    gameStatusText.text = "Failed to read Gameexe.dat from selected directory."
+                    dialogueText.text = "Failed to read Gameexe.dat from selected directory."
                     bruteForceButton.isEnabled = true
                 }
                 return@execute
@@ -189,6 +379,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }.getOrNull()
             }
+
             val rawResult = VulkanNativeBridge.nativeBruteForceGameexeKey(bytes, exeBytes)
             val parts = rawResult.split("|", limit = 3)
             val tag = parts.getOrNull(0) ?: "ERR"
@@ -201,24 +392,18 @@ class MainActivity : AppCompatActivity() {
                 if (tokens.size == 16) {
                     val toml = KeyTomlParser.formatKeyToml(tokens, "xor")
                     val wrote = SiglusAssetValidator.writeKeyToml(this, treeUri, toml)
-                    savedMsg = if (wrote) {
-                        "\nSaved key.toml to ${lastReport?.folderName}."
-                    } else {
-                        "\nCould not write key.toml (check folder write permission)."
-                    }
+                    savedMsg = if (wrote) " (saved key.toml)" else " (could not write key.toml)"
                 }
             }
 
             runOnUiThread {
-                gameStatusText.text = buildString {
-                    appendLine("Key Recovery [$tag]: $detail")
-                    if (hexCsv.isNotBlank()) {
-                        append("Key: $hexCsv")
-                    }
-                    append(savedMsg)
-                }
+                dialogueText.text = "Key [$tag]: $detail$savedMsg"
                 bruteForceButton.isEnabled = true
             }
         }
+    }
+
+    companion object {
+        private const val KEY_SAVED_TREE_URI = "saved_game_tree_uri"
     }
 }

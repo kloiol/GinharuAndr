@@ -21,4 +21,10 @@ object VulkanNativeBridge {
         gameexeBytes: ByteArray,
         exeBytes: ByteArray?
     ): String
+    external fun nativeLoadG00Image(g00Bytes: ByteArray): String
+    external fun nativeDecodeSceneChunk(
+        chunkBytes: ByteArray,
+        extraKey16: ByteArray?,
+        useExtraKey: Boolean
+    ): Array<String>
 }

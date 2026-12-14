@@ -1,8 +1,8 @@
-# Gin'iro, Haruka — Native Android Vulkan Player (V3)
+# Gin'iro, Haruka — Native Android Vulkan Player (V4)
 
 Native Android application targeting **Vulkan 1.1+** (NDK C++17 + JNI) for running a legally owned copy of *Gin'iro, Haruka* (SiglusEngine) on Android.
 
-## What's New in V3
+## What's New in V4
 
 - **True Edge-to-Edge Fullscreen (No Camera Cutout Bar)**: Configures `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS` (API 30+) / `shortEdges` (API 28+) and immersive sticky system bar hiding so the Vulkan canvas fills the entire display behind the punch-hole camera.
 - **Native SiglusEngine 16-Byte Key Brute-Forcer + `key.toml` Writer**: Reads `Gameexe.dat` from your selected game folder, runs native C++ key recovery + Siglus LZSS decompression verification, and saves `key.toml` directly into the game directory.

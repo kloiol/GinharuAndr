@@ -1,10 +1,24 @@
-# Gin'iro, Haruka — Native Android Vulkan Player (V4)
+# Ginharu SiglusEngine Android Builder (V8)
 
-Native Android application targeting **Vulkan 1.1+** (NDK C++17 + JNI) for running a legally owned copy of *Gin'iro, Haruka* (SiglusEngine) on Android.
+Automated GitHub Actions workflow that builds the full open-source
+[xmoezzz/siglus_rs](https://github.com/xmoezzz/siglus_rs) SiglusEngine runtime for
+Android (`arm64-v8a`), signs it with a persistent keystore (`app/debug.keystore`),
+and publishes the installable APK directly to the **Releases** tab.
 
-## What's New in V4
+## What You Get
+- Full SiglusEngine VM (`siglus_scene_vm`): startup screen, title/main menu,
+  layered `.g00` backgrounds and character sprites, message windows, choices,
+  backlog, save/load, and `.owp`/`.nwa`/`.ovk` music and voice playback.
+- `arm64-v8a`-only build to keep APK size compact and CI builds faster.
+- Persistent signing key + monotonic `versionCode = 800 + run_number` so newer
+  V8 builds install directly over older V8 builds without uninstalling.
+- Google Maven Central mirror injected automatically to avoid HTTP 429 CI errors.
 
-- **True Edge-to-Edge Fullscreen (No Camera Cutout Bar)**: Configures `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS` (API 30+) / `shortEdges` (API 28+) and immersive sticky system bar hiding so the Vulkan canvas fills the entire display behind the punch-hole camera.
-- **Native SiglusEngine 16-Byte Key Brute-Forcer + `key.toml` Writer**: Reads `Gameexe.dat` from your selected game folder, runs native C++ key recovery + Siglus LZSS decompression verification, and saves `key.toml` directly into the game directory.
-- **Seamless In-Place APK Upgrades**: Uses the same `applicationId` (`com.ginharu.vulkanplayer`), preserves the exact `app/debug.keystore` from V1/V2, and guarantees monotonically increasing `versionCode` (`300 + GITHUB_RUN_NUMBER`).
-- **Direct GitHub Releases Publishing**: `.github/workflows/build.yml` publishes the built APK directly to your repository's **Releases** tab (controlled by `publish_release`, default `true`).
+## Usage
+1. Upload all files from `GinharuVulkanPlayer_V8.zip` to your GitHub repository
+   (ensure `.github/workflows/build.yml` and `app/debug.keystore` are updated).
+2. Wait for the **Build Full SiglusEngine Android APK (siglus_rs)** workflow to
+   finish (~8–12 minutes on a fresh Rust build).
+3. Download the signed APK from your repository's **Releases** tab and install it.
+4. Point the launcher to your legally owned `Gin'iro, Haruka` game folder
+   (which already contains `Gameexe.dat`, `Scene.pck`, `key.toml`, `g00/`, `bgm/`, `koe/`).

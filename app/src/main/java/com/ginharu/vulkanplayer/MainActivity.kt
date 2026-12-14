@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -27,6 +28,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var dialogueBox: View
     private lateinit var vulkanStatusText: TextView
     private lateinit var sceneInfoText: TextView
+    private lateinit var indexProgressBar: ProgressBar
     private lateinit var dialogueText: TextView
     private lateinit var selectFolderButton: Button
     private lateinit var bruteForceButton: Button
@@ -46,7 +48,7 @@ class MainActivity : AppCompatActivity() {
     private var currentLines: List<String> = emptyList()
     private var currentLineIdx: Int = 0
     private var vulkanReady: Boolean = false
-    private var appVersion: String = "6.0"
+    private var appVersion: String = "7.0"
 
     private val legacyStoragePermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -73,14 +75,15 @@ class MainActivity : AppCompatActivity() {
 
         appVersion = runCatching {
             @Suppress("DEPRECATION")
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "6.0"
-        }.getOrDefault("6.0")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "7.0"
+        }.getOrDefault("7.0")
 
         vulkanView = findViewById(R.id.vulkanSurfaceView)
         topBar = findViewById(R.id.topToolbar)
         dialogueBox = findViewById(R.id.dialogueBox)
         vulkanStatusText = findViewById(R.id.vulkanStatusText)
         sceneInfoText = findViewById(R.id.sceneInfoText)
+        indexProgressBar = findViewById(R.id.indexProgressBar)
         dialogueText = findViewById(R.id.dialogueText)
         selectFolderButton = findViewById(R.id.selectFolderButton)
         bruteForceButton = findViewById(R.id.bruteForceKeyButton)
@@ -201,12 +204,30 @@ class MainActivity : AppCompatActivity() {
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
+    private fun updateIndexProgress(percent: Int, message: String) {
+        val clamped = percent.coerceIn(0, 100)
+        runOnUiThread {
+            indexProgressBar.visibility = View.VISIBLE
+            indexProgressBar.progress = clamped
+            dialogueText.text = "Indexing game folder: $clamped% — $message"
+        }
+    }
+
+    private fun hideIndexProgress() {
+        runOnUiThread {
+            indexProgressBar.visibility = View.GONE
+        }
+    }
+
     private fun loadGameDirectoryAsync(uri: Uri) {
-        dialogueText.text = "Indexing game directory (streaming mode, zero local copy)..."
+        updateIndexProgress(0, "Starting...")
         workerExecutor.execute {
-            val report = SiglusAssetValidator.inspectDirectory(this, uri)
+            val report = SiglusAssetValidator.inspectDirectory(this, uri) { pct, status ->
+                updateIndexProgress(pct, status)
+            }
             lastReport = report
             if (report == null) {
+                hideIndexProgress()
                 runOnUiThread {
                     dialogueText.text = "Unable to read selected directory. Tap Folder to grant access again."
                     setControlsEnabled(false, false, false)
@@ -214,12 +235,19 @@ class MainActivity : AppCompatActivity() {
                 return@execute
             }
 
+            updateIndexProgress(92, "Indexing Scene.pck table...")
             val idx = report.sceneUri?.let { ScenePckIndex.loadIndex(this, it) }
             sceneIndex = idx
             currentG00Idx = 0
-            currentSceneIdx = 0
+
+            // Prefer starting on the first story scene (skip '_' system scripts)
+            val firstStoryIdx = idx?.entries?.indexOfFirst { !it.name.startsWith("_") }
+                ?.takeIf { it >= 0 } ?: 0
+            currentSceneIdx = firstStoryIdx
+            updateIndexProgress(100, "Ready (${report.g00Files.size} .g00, ${idx?.entries?.size ?: 0} scenes)")
 
             runOnUiThread {
+                hideIndexProgress()
                 setControlsEnabled(
                     canKey = report.hasGameexeDat,
                     canBg = report.g00Files.isNotEmpty(),
@@ -234,7 +262,7 @@ class MainActivity : AppCompatActivity() {
                     loadG00AtIndex(0)
                 }
                 if (idx != null && idx.entries.isNotEmpty()) {
-                    loadSceneAtIndex(0, autoSkipEmpty = true)
+                    loadSceneAtIndex(firstStoryIdx, autoSkipEmpty = true)
                 } else {
                     dialogueText.text = "Scene.pck not found or unreadable in ${report.folderName}."
                 }
@@ -294,7 +322,7 @@ class MainActivity : AppCompatActivity() {
         workerExecutor.execute {
             var chosenIdx = startIndex
             var decoded: List<String> = emptyList()
-            val maxProbe = if (autoSkipEmpty) minOf(idx.entries.size, 30) else 1
+            val maxProbe = if (autoSkipEmpty) minOf(idx.entries.size, 100) else 1
 
             for (step in 0 until maxProbe) {
                 val tryIdx = (startIndex + step) % idx.entries.size

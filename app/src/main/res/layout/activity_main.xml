@@ -131,6 +131,17 @@
         android:orientation="vertical"
         android:padding="14dp">
 
+        <ProgressBar
+            android:id="@+id/indexProgressBar"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="6dp"
+            android:layout_marginBottom="8dp"
+            android:max="100"
+            android:progress="0"
+            android:progressTint="#64B5F6"
+            android:visibility="gone" />
+
         <TextView
             android:id="@+id/dialogueText"
             android:layout_width="match_parent"

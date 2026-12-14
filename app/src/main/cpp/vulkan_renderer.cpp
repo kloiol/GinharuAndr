@@ -173,11 +173,26 @@ bool VulkanRenderer::createSwapchain() {
         }
     }
 
-    VkExtent2D extent = caps.currentExtent;
-    if (extent.width == UINT32_MAX || extent.width == 0 || extent.height == 0) {
-        extent.width = static_cast<uint32_t>(std::max(1, ANativeWindow_getWidth(window_)));
-        extent.height = static_cast<uint32_t>(std::max(1, ANativeWindow_getHeight(window_)));
+    // On Android, portrait-native panels report ROTATE_90/270 in caps.currentTransform and
+    // swapped (portrait) dimensions in caps.currentExtent. Requesting IDENTITY lets SurfaceFlinger
+    // handle hardware display rotation so our swapchain matches logical landscape orientation.
+    VkSurfaceTransformFlagBitsKHR preTransform = caps.currentTransform;
+    if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
+        preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     }
+
+    int32_t winW = ANativeWindow_getWidth(window_);
+    int32_t winH = ANativeWindow_getHeight(window_);
+    VkExtent2D extent = caps.currentExtent;
+    if (preTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR && winW > 0 && winH > 0) {
+        extent.width = static_cast<uint32_t>(winW);
+        extent.height = static_cast<uint32_t>(winH);
+    } else if (extent.width == UINT32_MAX || extent.width == 0 || extent.height == 0) {
+        extent.width = static_cast<uint32_t>(std::max(1, winW));
+        extent.height = static_cast<uint32_t>(std::max(1, winH));
+    }
+    extent.width = std::clamp(extent.width, caps.minImageExtent.width, caps.maxImageExtent.width);
+    extent.height = std::clamp(extent.height, caps.minImageExtent.height, caps.maxImageExtent.height);
 
     uint32_t imageCount = caps.minImageCount + 1;
     if (caps.maxImageCount > 0 && imageCount > caps.maxImageCount) {
@@ -201,7 +216,7 @@ bool VulkanRenderer::createSwapchain() {
     createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
         (swapchainSupportsTransferDst_ ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
     createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    createInfo.preTransform = caps.currentTransform;
+    createInfo.preTransform = preTransform;
     createInfo.compositeAlpha = compositeAlpha;
     createInfo.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     createInfo.clipped = VK_TRUE;

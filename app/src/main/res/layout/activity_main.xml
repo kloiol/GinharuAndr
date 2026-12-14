@@ -10,6 +10,7 @@
         android:layout_height="match_parent" />
 
     <LinearLayout
+        android:id="@+id/hudOverlay"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
@@ -35,11 +36,25 @@
             android:textColor="#C9D6DF"
             android:textSize="12sp" />
 
-        <Button
-            android:id="@+id/selectFolderButton"
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="@string/button_select_game_folder" />
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/selectFolderButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/button_select_game_folder" />
+
+            <Button
+                android:id="@+id/bruteForceKeyButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="12dp"
+                android:enabled="false"
+                android:text="@string/button_bruteforce_key" />
+        </LinearLayout>
     </LinearLayout>
 </FrameLayout>

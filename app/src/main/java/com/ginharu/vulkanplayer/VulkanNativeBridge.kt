@@ -17,4 +17,5 @@ object VulkanNativeBridge {
         hasKeyToml: Boolean,
         encryptionMode: String
     ): String
+    external fun nativeBruteForceGameexeKey(gameexeBytes: ByteArray): String
 }

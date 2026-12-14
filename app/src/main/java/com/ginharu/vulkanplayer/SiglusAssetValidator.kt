@@ -7,6 +7,7 @@ import androidx.documentfile.provider.DocumentFile
 data class SiglusDirectoryReport(
     val folderName: String,
     val hasGameexeDat: Boolean,
+    val gameexeUri: Uri?,
     val hasScenePck: Boolean,
     val hasKeyToml: Boolean,
     val keyConfig: SiglusKeyConfig?,
@@ -26,8 +27,8 @@ object SiglusAssetValidator {
         fun findIgnoreCase(name: String): DocumentFile? =
             children.firstOrNull { it.name.equals(name, ignoreCase = true) }
 
-        val hasGameexe = findIgnoreCase("Gameexe.dat") != null
-        val hasScene = findIgnoreCase("Scene.pck") != null
+        val gameexeFile = findIgnoreCase("Gameexe.dat")
+        val sceneFile = findIgnoreCase("Scene.pck")
         val keyFile = findIgnoreCase("key.toml")
 
         val keyConfig = keyFile?.let { file ->
@@ -42,11 +43,24 @@ object SiglusAssetValidator {
 
         return SiglusDirectoryReport(
             folderName = root.name ?: "Selected Folder",
-            hasGameexeDat = hasGameexe,
-            hasScenePck = hasScene,
+            hasGameexeDat = gameexeFile != null,
+            gameexeUri = gameexeFile?.uri,
+            hasScenePck = sceneFile != null,
             hasKeyToml = keyFile != null,
             keyConfig = keyConfig,
             foundSubdirs = foundDirs
         )
+    }
+
+    fun writeKeyToml(context: Context, treeUri: Uri, tomlContent: String): Boolean {
+        val root = DocumentFile.fromTreeUri(context, treeUri) ?: return false
+        val existing = root.listFiles().firstOrNull { it.name.equals("key.toml", ignoreCase = true) }
+        val target = existing ?: root.createFile("application/octet-stream", "key.toml") ?: return false
+        return runCatching {
+            context.contentResolver.openOutputStream(target.uri, "wt")?.use { out ->
+                out.write(tomlContent.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } != null
+        }.getOrDefault(false)
     }
 }

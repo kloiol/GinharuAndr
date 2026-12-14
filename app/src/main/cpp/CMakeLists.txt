@@ -3,6 +3,7 @@ project("ginharu_vulkan" LANGUAGES CXX)
 
 add_library(ginharu_vulkan SHARED
     vulkan_renderer.cpp
+    siglus_key_finder.cpp
     jni_bridge.cpp
 )
 

@@ -364,7 +364,10 @@ bool VulkanRenderer::renderFrame(float phase) {
     // Subtle silver-winter twilight pulse while awaiting SiglusEngine scene draw calls
     float pulse = 0.5f + 0.5f * std::sin(phase);
     VkClearValue clearColor{};
-    clearColor.color = {{0.07f + 0.04f * pulse, 0.10f + 0.05f * pulse, 0.16f + 0.07f * pulse, 1.0f}};
+    clearColor.color.float32[0] = 0.07f + 0.04f * pulse;
+    clearColor.color.float32[1] = 0.10f + 0.05f * pulse;
+    clearColor.color.float32[2] = 0.16f + 0.07f * pulse;
+    clearColor.color.float32[3] = 1.0f;
 
     VkRenderPassBeginInfo rpBegin{};
     rpBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;

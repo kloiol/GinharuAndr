@@ -1,4 +1,4 @@
-# Gin'iro, Haruka — Native Android Vulkan Player Scaffold (V1)
+# Gin'iro, Haruka — Native Android Vulkan Player Scaffold (V2)
 
 Native Android application scaffold targeting **Vulkan 1.1** (via Android NDK C++17 + JNI) for running a legally owned copy of *Gin'iro, Haruka* (SiglusEngine) on Android.
 

@@ -8,6 +8,7 @@ data class SiglusDirectoryReport(
     val folderName: String,
     val hasGameexeDat: Boolean,
     val gameexeUri: Uri?,
+    val exeUri: Uri?,
     val hasScenePck: Boolean,
     val hasKeyToml: Boolean,
     val keyConfig: SiglusKeyConfig?,
@@ -28,6 +29,10 @@ object SiglusAssetValidator {
             children.firstOrNull { it.name.equals(name, ignoreCase = true) }
 
         val gameexeFile = findIgnoreCase("Gameexe.dat")
+        val exeFile = findIgnoreCase("SiglusEngine.exe")
+            ?: children.firstOrNull {
+                it.isFile && (it.name?.endsWith(".exe", ignoreCase = true) == true)
+            }
         val sceneFile = findIgnoreCase("Scene.pck")
         val keyFile = findIgnoreCase("key.toml")
 
@@ -45,6 +50,7 @@ object SiglusAssetValidator {
             folderName = root.name ?: "Selected Folder",
             hasGameexeDat = gameexeFile != null,
             gameexeUri = gameexeFile?.uri,
+            exeUri = exeFile?.uri,
             hasScenePck = sceneFile != null,
             hasKeyToml = keyFile != null,
             keyConfig = keyConfig,

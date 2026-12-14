@@ -98,7 +98,7 @@ Java_com_ginharu_vulkanplayer_VulkanNativeBridge_nativeNotifyGameConfig(
 
 JNIEXPORT jstring JNICALL
 Java_com_ginharu_vulkanplayer_VulkanNativeBridge_nativeBruteForceGameexeKey(
-        JNIEnv* env, jobject /*thiz*/, jbyteArray gameexeBytes) {
+        JNIEnv* env, jobject /*thiz*/, jbyteArray gameexeBytes, jbyteArray exeBytes) {
     if (!gameexeBytes) {
         return env->NewStringUTF("ERR||Gameexe.dat byte array is null");
     }
@@ -110,8 +110,16 @@ Java_com_ginharu_vulkanplayer_VulkanNativeBridge_nativeBruteForceGameexeKey(
         return env->NewStringUTF("ERR||Empty Gameexe.dat buffer");
     }
 
+    jsize exeLen = exeBytes ? env->GetArrayLength(exeBytes) : 0;
+    jbyte* exeRaw = (exeBytes && exeLen > 0) ? env->GetByteArrayElements(exeBytes, nullptr) : nullptr;
+
     KeyRecoveryResult res = SiglusKeyFinder::bruteForceGameexe(
-        reinterpret_cast<const uint8_t*>(raw), static_cast<size_t>(len));
+        reinterpret_cast<const uint8_t*>(raw),
+        static_cast<size_t>(len),
+        reinterpret_cast<const uint8_t*>(exeRaw),
+        static_cast<size_t>(exeLen));
+
+    if (exeRaw) env->ReleaseByteArrayElements(exeBytes, exeRaw, JNI_ABORT);
     env->ReleaseByteArrayElements(gameexeBytes, raw, JNI_ABORT);
 
     std::ostringstream hexKey;

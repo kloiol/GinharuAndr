@@ -66,12 +66,17 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
+        val appVersion = runCatching {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "5.0"
+        }.getOrDefault("5.0")
+
         vulkanView.onVulkanReady = { ok, info ->
             runOnUiThread {
                 vulkanStatusText.text = if (ok) {
-                    "Vulkan Active: $info"
+                    "v$appVersion | Vulkan Active: $info"
                 } else {
-                    "Vulkan Init Failed: $info"
+                    "v$appVersion | Vulkan Init Failed: $info"
                 }
             }
         }
@@ -176,7 +181,15 @@ class MainActivity : AppCompatActivity() {
                 return@execute
             }
 
-            val rawResult = VulkanNativeBridge.nativeBruteForceGameexeKey(bytes)
+            val exeBytes = lastReport?.exeUri?.let { exeUri ->
+                runCatching {
+                    contentResolver.openInputStream(exeUri)?.use { stream ->
+                        val data = stream.readBytes()
+                        if (data.size <= 32 * 1024 * 1024) data else null
+                    }
+                }.getOrNull()
+            }
+            val rawResult = VulkanNativeBridge.nativeBruteForceGameexeKey(bytes, exeBytes)
             val parts = rawResult.split("|", limit = 3)
             val tag = parts.getOrNull(0) ?: "ERR"
             val hexCsv = parts.getOrNull(1) ?: ""

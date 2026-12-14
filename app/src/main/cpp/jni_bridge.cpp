@@ -1,5 +1,7 @@
 #include "vulkan_renderer.h"
 #include "siglus_key_finder.h"
+#include "siglus_g00_decoder.h"
+#include "siglus_scene_parser.h"
 
 #include <jni.h>
 #include <android/log.h>
@@ -139,6 +141,92 @@ Java_com_ginharu_vulkanplayer_VulkanNativeBridge_nativeBruteForceGameexeKey(
 
     LOGI("Brute-force result: %s", payload.str().c_str());
     return env->NewStringUTF(payload.str().c_str());
+}
+
+
+JNIEXPORT jstring JNICALL
+Java_com_ginharu_vulkanplayer_VulkanNativeBridge_nativeLoadG00Image(
+        JNIEnv* env, jobject /*thiz*/, jbyteArray g00Bytes) {
+    if (!g00Bytes) {
+        return env->NewStringUTF("ERR|Null .g00 buffer");
+    }
+    jsize len = env->GetArrayLength(g00Bytes);
+    jbyte* raw = env->GetByteArrayElements(g00Bytes, nullptr);
+    if (!raw || len <= 0) {
+        if (raw) env->ReleaseByteArrayElements(g00Bytes, raw, JNI_ABORT);
+        return env->NewStringUTF("ERR|Empty .g00 buffer");
+    }
+
+    G00Image img = SiglusG00Decoder::decode(
+        reinterpret_cast<const uint8_t*>(raw), static_cast<size_t>(len));
+    env->ReleaseByteArrayElements(g00Bytes, raw, JNI_ABORT);
+
+    if (!img.ok) {
+        std::string msg = "ERR|" + img.error;
+        return env->NewStringUTF(msg.c_str());
+    }
+
+    bool uploaded = false;
+    {
+        std::lock_guard<std::mutex> lock(gRendererMutex);
+        if (gRenderer && gRenderer->isInitialized()) {
+            uploaded = gRenderer->uploadRgbaTexture(img.rgba.data(), img.width, img.height);
+        }
+    }
+    if (!uploaded) {
+        return env->NewStringUTF("ERR|Vulkan renderer not ready for texture upload");
+    }
+
+    std::ostringstream oss;
+    oss << "OK|" << img.width << "x" << img.height << " (g00 type " << static_cast<int>(img.type) << ")";
+    return env->NewStringUTF(oss.str().c_str());
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_ginharu_vulkanplayer_VulkanNativeBridge_nativeDecodeSceneChunk(
+        JNIEnv* env, jobject /*thiz*/, jbyteArray chunkBytes, jbyteArray extraKey16, jboolean useExtraKey) {
+    jclass strClass = env->FindClass("java/lang/String");
+    if (!chunkBytes) {
+        return env->NewObjectArray(0, strClass, nullptr);
+    }
+
+    jsize len = env->GetArrayLength(chunkBytes);
+    jbyte* raw = env->GetByteArrayElements(chunkBytes, nullptr);
+    if (!raw || len <= 0) {
+        if (raw) env->ReleaseByteArrayElements(chunkBytes, raw, JNI_ABORT);
+        return env->NewObjectArray(0, strClass, nullptr);
+    }
+
+    jbyte* keyRaw = nullptr;
+    jsize keyLen = 0;
+    if (extraKey16) {
+        keyLen = env->GetArrayLength(extraKey16);
+        if (keyLen == 16) {
+            keyRaw = env->GetByteArrayElements(extraKey16, nullptr);
+        }
+    }
+
+    SceneDecodeResult res = SiglusSceneParser::decodeSceneChunk(
+        reinterpret_cast<const uint8_t*>(raw),
+        static_cast<size_t>(len),
+        reinterpret_cast<const uint8_t*>(keyRaw),
+        useExtraKey == JNI_TRUE && keyRaw != nullptr);
+
+    if (keyRaw) env->ReleaseByteArrayElements(extraKey16, keyRaw, JNI_ABORT);
+    env->ReleaseByteArrayElements(chunkBytes, raw, JNI_ABORT);
+
+    if (!res.ok) {
+        LOGI("Scene decode error: %s", res.error.c_str());
+        return env->NewObjectArray(0, strClass, nullptr);
+    }
+
+    jobjectArray outArr = env->NewObjectArray(static_cast<jsize>(res.lines.size()), strClass, nullptr);
+    for (size_t i = 0; i < res.lines.size(); ++i) {
+        jstring jstr = env->NewStringUTF(res.lines[i].c_str());
+        env->SetObjectArrayElement(outArr, static_cast<jsize>(i), jstr);
+        env->DeleteLocalRef(jstr);
+    }
+    return outArr;
 }
 
 } // extern "C"

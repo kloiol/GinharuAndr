@@ -8,8 +8,8 @@ from pathlib import Path
 
 def patch_gradle():
     run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
-    ver_code = 1600 + run_num
-    ver_name = f"16.0.{run_num}"
+    ver_code = 1700 + run_num
+    ver_name = f"17.0.{run_num}"
 
     settings = Path("siglus_rs/platform/android/settings.gradle.kts")
     if settings.exists():
@@ -177,6 +177,20 @@ def patch_orientation_blur_and_reader_menu():
     if launcher.exists():
         txt = launcher.read_text(encoding="utf-8")
         if "siglus_orientation_prefs" not in txt:
+            old_tree_decl = (
+                "    private final ActivityResultLauncher<Uri> openTreeLauncher =\n"
+                "            registerForActivityResult(new ActivityResultContracts.OpenDocumentTree(), this::onImportTreeSelected);"
+            )
+            new_tree_decl = (
+                "    private final ActivityResultLauncher<Uri> openTreeLauncher =\n"
+                "            registerForActivityResult(new ActivityResultContracts.OpenDocumentTree(), this::onImportTreeSelected);\n"
+                "    private String pendingFontGameId = null;\n"
+                "    private final ActivityResultLauncher<String[]> openFontLauncher =\n"
+                "            registerForActivityResult(new ActivityResultContracts.OpenDocument(), this::onFontFileSelected);"
+            )
+            assert old_tree_decl in txt, "openTreeLauncher anchor not found in LauncherActivity.java"
+            txt = txt.replace(old_tree_decl, new_tree_decl, 1)
+
             old_siglus_launch = (
                 "                LaunchConfig.write(this, e.rootPath);\n"
                 "                startActivity(new Intent(this, SiglusGameActivity.class));"
@@ -188,6 +202,7 @@ def patch_orientation_blur_and_reader_menu():
                 '                siglusIntent.putExtra("backdrop_blur_strength", getBlurStrength(e.id));\n'
                 '                siglusIntent.putExtra("reader_overlay_enabled", isReaderEnabled(e.id));\n'
                 '                siglusIntent.putExtra("reader_overlay_color", getReaderColor(e.id));\n'
+                '                siglusIntent.putExtra("reader_overlay_font", getReaderFont(e.id));\n'
                 "                startActivity(siglusIntent);"
             )
             assert old_siglus_launch in txt, "Expected SiglusGameActivity launch snippet not found"
@@ -229,6 +244,7 @@ def patch_orientation_blur_and_reader_menu():
                 '        actions.add("Orientation (" + orientationLabel(e.id) + ")");\n'
                 '        actions.add("Backdrop Blur (" + blurLabel(e.id) + ")");\n'
                 '        actions.add("Reader Overlay (" + readerLabel(e.id) + ")");\n'
+                '        actions.add("Reader Font (" + readerFontLabel(e.id) + ")");\n'
                 '        if (!e.nlsOptions.isEmpty()) {\n'
                 '            actions.add("Text Encoding (" + e.nlsLabel() + ")");\n'
                 '        }\n'
@@ -246,6 +262,8 @@ def patch_orientation_blur_and_reader_menu():
                 '                        chooseBackdropBlur(e);\n'
                 '                    } else if (action.startsWith("Reader Overlay")) {\n'
                 '                        chooseReaderOverlay(e);\n'
+                '                    } else if (action.startsWith("Reader Font")) {\n'
+                '                        chooseReaderFont(e);\n'
                 '                    } else if (action.startsWith("Text Encoding")) {\n'
                 '                        chooseNls(e);\n'
                 '                    } else {\n'
@@ -473,6 +491,139 @@ def patch_orientation_blur_and_reader_menu():
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    private java.io.File getReaderFontsDir() {
+        java.io.File dir = new java.io.File(getFilesDir(), "reader_fonts");
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private String getReaderFont(String gameId) {
+        if (gameId == null) return "";
+        return getSharedPreferences("siglus_orientation_prefs", MODE_PRIVATE)
+                .getString("reader_font_" + gameId, "");
+    }
+
+    private void setReaderFont(String gameId, String fontSpec) {
+        if (gameId == null) return;
+        getSharedPreferences("siglus_orientation_prefs", MODE_PRIVATE)
+                .edit()
+                .putString("reader_font_" + gameId, fontSpec == null ? "" : fontSpec)
+                .apply();
+    }
+
+    private String readerFontLabel(String gameId) {
+        String spec = getReaderFont(gameId);
+        if (spec == null || spec.isEmpty()) return "Default Sans";
+        if ("serif".equals(spec)) return "Serif";
+        if ("monospace".equals(spec)) return "Monospace";
+        if (spec.startsWith("file:")) {
+            java.io.File f = new java.io.File(spec.substring(5));
+            if (f.exists()) return f.getName();
+        }
+        return "Default Sans";
+    }
+
+    private void chooseReaderFont(GameEntry e) {
+        final List<String> labels = new ArrayList<>();
+        final List<String> specs = new ArrayList<>();
+        labels.add("Default Sans");
+        specs.add("");
+        labels.add("Serif");
+        specs.add("serif");
+        labels.add("Monospace");
+        specs.add("monospace");
+
+        java.io.File[] files = getReaderFontsDir().listFiles();
+        if (files != null) {
+            java.util.Arrays.sort(files, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+            for (java.io.File f : files) {
+                if (f.isFile()) {
+                    labels.add(f.getName());
+                    specs.add("file:" + f.getAbsolutePath());
+                }
+            }
+        }
+
+        String current = getReaderFont(e.id);
+        int checked = 0;
+        for (int i = 0; i < specs.size(); i++) {
+            if (specs.get(i).equals(current)) {
+                checked = i;
+                break;
+            }
+        }
+
+        new AlertDialog.Builder(this)
+                .setTitle("Reader Overlay Font")
+                .setSingleChoiceItems(labels.toArray(new String[0]), checked, (dlg, which) -> {
+                    dlg.dismiss();
+                    setReaderFont(e.id, specs.get(which));
+                    Toast.makeText(this, "Font: " + labels.get(which), Toast.LENGTH_SHORT).show();
+                })
+                .setNeutralButton("Import .ttf...", (dlg, which) -> {
+                    pendingFontGameId = e.id;
+                    openFontLauncher.launch(new String[] { "*/*" });
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void onFontFileSelected(@Nullable Uri uri) {
+        String gameId = pendingFontGameId;
+        pendingFontGameId = null;
+        if (uri == null) return;
+        String displayName = "imported_font.ttf";
+        try (android.database.Cursor c = getContentResolver().query(
+                uri, new String[] { android.provider.OpenableColumns.DISPLAY_NAME }, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String n = c.getString(0);
+                if (n != null && !n.trim().isEmpty()) {
+                    displayName = n.trim();
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        String safeName = displayName.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (!safeName.toLowerCase(java.util.Locale.ROOT).endsWith(".ttf")
+                && !safeName.toLowerCase(java.util.Locale.ROOT).endsWith(".otf")) {
+            Toast.makeText(this, "Please select a .ttf or .otf font file", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        java.io.File dest = new java.io.File(getReaderFontsDir(), safeName);
+        try (java.io.InputStream in = getContentResolver().openInputStream(uri);
+             java.io.FileOutputStream out = new java.io.FileOutputStream(dest)) {
+            if (in == null) {
+                Toast.makeText(this, "Could not open selected font file", Toast.LENGTH_LONG).show();
+                return;
+            }
+            byte[] buf = new byte[16384];
+            int len;
+            while ((len = in.read(buf)) > 0) {
+                out.write(buf, 0, len);
+            }
+        } catch (Throwable t) {
+            Toast.makeText(this, "Font import failed: " + t.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        try {
+            android.graphics.Typeface tf = android.graphics.Typeface.createFromFile(dest);
+            if (tf == null) throw new RuntimeException("Unsupported font");
+        } catch (Throwable t) {
+            dest.delete();
+            Toast.makeText(this, "Invalid or corrupted font file", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        if (gameId != null) {
+            setReaderFont(gameId, "file:" + dest.getAbsolutePath());
+        }
+        Toast.makeText(this, "Imported & selected: " + safeName, Toast.LENGTH_SHORT).show();
     }
 """
             idx = txt.rfind("}")
@@ -868,7 +1019,10 @@ Java_com_chino_siglus_NativeSiglus_getReaderState(JNIEnv* env, jclass, jlong han
     private android.widget.ScrollView readerScroll;
     private android.widget.LinearLayout readerMessagesBox;
     private android.widget.LinearLayout readerChoicesBox;
-    private android.widget.TextView readerAdvanceBtn;
+    private android.widget.FrameLayout readerAdvanceBtn;
+    private android.widget.TextView readerAdvanceSymbol;
+    private android.animation.ObjectAnimator readerPulseAnim;
+    private android.graphics.Typeface readerTypeface = android.graphics.Typeface.DEFAULT;
     private android.widget.TextView readerTogglePill;
     private String lastReaderJson = "";
     private int readerPollCounter = 0;
@@ -890,9 +1044,27 @@ Java_com_chino_siglus_NativeSiglus_getReaderState(JNIEnv* env, jclass, jlong han
         return gd;
     }
 
+    private android.graphics.Typeface loadReaderTypeface(String spec) {
+        if (spec == null || spec.isEmpty()) return android.graphics.Typeface.DEFAULT;
+        if ("serif".equals(spec)) return android.graphics.Typeface.SERIF;
+        if ("monospace".equals(spec)) return android.graphics.Typeface.MONOSPACE;
+        if (spec.startsWith("file:")) {
+            try {
+                java.io.File f = new java.io.File(spec.substring(5));
+                if (f.isFile()) {
+                    android.graphics.Typeface tf = android.graphics.Typeface.createFromFile(f);
+                    if (tf != null) return tf;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return android.graphics.Typeface.DEFAULT;
+    }
+
     private void setupReaderOverlay() {
         readerOverlayEnabled = getIntent() == null || getIntent().getBooleanExtra("reader_overlay_enabled", true);
         readerOverlayRgb = getIntent() != null ? (getIntent().getIntExtra("reader_overlay_color", 0x000000) & 0xFFFFFF) : 0x000000;
+        String fontSpec = getIntent() != null ? getIntent().getStringExtra("reader_overlay_font") : "";
+        readerTypeface = loadReaderTypeface(fontSpec);
         if (!readerOverlayEnabled) {
             return;
         }
@@ -939,21 +1111,35 @@ Java_com_chino_siglus_NativeSiglus_getReaderState(JNIEnv* env, jclass, jlong han
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Dedicated bottom "Advance text" button
-        readerAdvanceBtn = new android.widget.TextView(this);
-        readerAdvanceBtn.setText("Advance text   \u21B5");
-        readerAdvanceBtn.setTextColor(primaryText);
-        readerAdvanceBtn.setTextSize(17f);
-        readerAdvanceBtn.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        readerAdvanceBtn.setGravity(android.view.Gravity.CENTER);
+        // Dedicated bottom advance button with slowly pulsing ↵ symbol (0% -> 100% -> 0% over 3s)
+        readerAdvanceBtn = new android.widget.FrameLayout(this);
         readerAdvanceBtn.setBackground(makeRoundedBox(btnFill, borderColor, 14f, 1.4f));
-        readerAdvanceBtn.setPadding((int) (16 * dp), (int) (14 * dp), (int) (16 * dp), (int) (14 * dp));
+        readerAdvanceBtn.setPadding((int) (16 * dp), (int) (10 * dp), (int) (16 * dp), (int) (10 * dp));
         readerAdvanceBtn.setOnClickListener(v -> {
             if (handle != 0) {
                 NativeSiglus.readerAdvance(handle);
                 pollReaderOverlay(true);
             }
         });
+
+        readerAdvanceSymbol = new android.widget.TextView(this);
+        readerAdvanceSymbol.setText("\u21B5");
+        readerAdvanceSymbol.setTextColor(primaryText);
+        readerAdvanceSymbol.setTextSize(26f);
+        readerAdvanceSymbol.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        readerAdvanceSymbol.setGravity(android.view.Gravity.CENTER);
+        readerAdvanceBtn.addView(readerAdvanceSymbol, new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.CENTER));
+
+        readerPulseAnim = android.animation.ObjectAnimator.ofFloat(readerAdvanceSymbol, "alpha", 0.0f, 1.0f);
+        readerPulseAnim.setDuration(1500L);
+        readerPulseAnim.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+        readerPulseAnim.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+        readerPulseAnim.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
+        readerPulseAnim.start();
+
         readerLayer.addView(readerAdvanceBtn, new android.widget.LinearLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1063,7 +1249,7 @@ Java_com_chino_siglus_NativeSiglus_getReaderState(JNIEnv* env, jclass, jlong han
                         spTv.setText(speaker);
                         spTv.setTextColor(speakerColor);
                         spTv.setTextSize(13.5f);
-                        spTv.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                        spTv.setTypeface(readerTypeface, android.graphics.Typeface.BOLD);
                         spTv.setPadding(0, 0, 0, (int) (4 * dp));
                         card.addView(spTv);
                     }
@@ -1072,6 +1258,7 @@ Java_com_chino_siglus_NativeSiglus_getReaderState(JNIEnv* env, jclass, jlong han
                     bodyTv.setText(text);
                     bodyTv.setTextColor(isCurrent ? curTextColor : prevTextColor);
                     bodyTv.setTextSize(isCurrent ? 17f : 15.5f);
+                    bodyTv.setTypeface(readerTypeface);
                     bodyTv.setLineSpacing(0f, 1.22f);
                     card.addView(bodyTv);
 
@@ -1098,7 +1285,7 @@ Java_com_chino_siglus_NativeSiglus_getReaderState(JNIEnv* env, jclass, jlong han
                     btn.setText(chText);
                     btn.setTextColor(curTextColor);
                     btn.setTextSize(16.5f);
-                    btn.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                    btn.setTypeface(readerTypeface, android.graphics.Typeface.BOLD);
                     btn.setGravity(android.view.Gravity.CENTER);
                     btn.setBackground(makeRoundedBox(choiceFill, curStroke, 14f, 1.4f));
                     btn.setPadding((int) (16 * dp), (int) (13 * dp), (int) (16 * dp), (int) (13 * dp));

@@ -8,8 +8,8 @@ from pathlib import Path
 
 def patch_gradle():
     run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
-    ver_code = 1900 + run_num
-    ver_name = f"19.0.{run_num}"
+    ver_code = 2000 + run_num
+    ver_name = f"20.0.{run_num}"
 
     settings = Path("siglus_rs/platform/android/settings.gradle.kts")
     if settings.exists():
@@ -2622,6 +2622,304 @@ def patch_github_self_updater():
             print(f"[patch] Added GitHub Releases self-updater (repo={safe_repo or '<unset>'}) to LauncherActivity.java")
 
 
+
+def patch_soft_keyboard_ime():
+    # 1. Prevent keyboard from resizing/squishing Vulkan surface in AndroidManifest.xml
+    manifest = Path("siglus_rs/platform/android/app/src/main/AndroidManifest.xml")
+    if manifest.exists():
+        mtxt = manifest.read_text(encoding="utf-8")
+        if "windowSoftInputMode" not in mtxt and 'android:name=".SiglusGameActivity"' in mtxt:
+            mtxt = mtxt.replace(
+                'android:name=".SiglusGameActivity"',
+                'android:name=".SiglusGameActivity"\n            android:windowSoftInputMode="adjustNothing|stateHidden"',
+                1,
+            )
+            manifest.write_text(mtxt, encoding="utf-8")
+            print("[patch] Added windowSoftInputMode=adjustNothing to SiglusGameActivity in AndroidManifest.xml")
+
+    # 2. Add JNI wrappers for existing siglus_android_ime_area / text_input / ime_preedit in siglus_jni.cpp
+    jni = Path("siglus_rs/platform/android/app/src/main/cpp/siglus_jni.cpp")
+    if jni.exists():
+        jtxt = jni.read_text(encoding="utf-8")
+        if "NativeSiglus_wantsSoftKeyboard" not in jtxt:
+            extra_jni = r"""
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_chino_siglus_NativeSiglus_wantsSoftKeyboard(JNIEnv*, jclass, jlong handle) {
+    if (handle == 0) return JNI_FALSE;
+    load_api_or_log();
+    using fn_t = int (*)(void*, int*);
+    auto fn = reinterpret_cast<fn_t>(load_symbol("siglus_android_ime_area"));
+    if (fn) {
+        int rect[4] = {0, 0, 0, 0};
+        return fn(reinterpret_cast<void*>(handle), rect) != 0 ? JNI_TRUE : JNI_FALSE;
+    }
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_textInput(JNIEnv* env, jclass, jlong handle, jstring text) {
+    if (handle == 0 || text == nullptr) return;
+    load_api_or_log();
+    using fn_t = void (*)(void*, const char*);
+    auto fn = reinterpret_cast<fn_t>(load_symbol("siglus_android_text_input"));
+    if (fn) {
+        const char* utf = env->GetStringUTFChars(text, nullptr);
+        if (utf) {
+            fn(reinterpret_cast<void*>(handle), utf);
+            env->ReleaseStringUTFChars(text, utf);
+        }
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_imePreedit(JNIEnv* env, jclass, jlong handle, jstring text, jint cursorStart, jint cursorEnd) {
+    if (handle == 0) return;
+    load_api_or_log();
+    using fn_t = void (*)(void*, const char*, int, int);
+    auto fn = reinterpret_cast<fn_t>(load_symbol("siglus_android_ime_preedit"));
+    if (fn) {
+        if (text == nullptr) {
+            fn(reinterpret_cast<void*>(handle), nullptr, -1, -1);
+            return;
+        }
+        const char* utf = env->GetStringUTFChars(text, nullptr);
+        if (utf) {
+            fn(reinterpret_cast<void*>(handle), utf, static_cast<int>(cursorStart), static_cast<int>(cursorEnd));
+            env->ReleaseStringUTFChars(text, utf);
+        }
+    }
+}
+"""
+            jtxt = jtxt + "\n" + extra_jni
+            jni.write_text(jtxt, encoding="utf-8")
+            print("[patch] Added JNI soft-keyboard IME bridges to siglus_jni.cpp")
+
+    # 3. Declare methods in NativeSiglus.java
+    ns = Path("siglus_rs/platform/android/app/src/main/java/com/chino/siglus/NativeSiglus.java")
+    if ns.exists():
+        ntxt = ns.read_text(encoding="utf-8")
+        if "wantsSoftKeyboard(" not in ntxt:
+            ntxt = ntxt.replace(
+                "public static native void destroy(long handle);",
+                (
+                    "public static native void destroy(long handle);\n"
+                    "    public static native boolean wantsSoftKeyboard(long handle);\n"
+                    "    public static native void textInput(long handle, String textUtf8);\n"
+                    "    public static native void imePreedit(long handle, String textUtf8, int cursorStart, int cursorEnd);"
+                ),
+                1,
+            )
+            ns.write_text(ntxt, encoding="utf-8")
+            print("[patch] Declared NativeSiglus IME methods in NativeSiglus.java")
+
+    # 4. Wire soft keyboard proxy view & auto show/hide into SiglusGameActivity.java
+    act = Path("siglus_rs/platform/android/app/src/main/java/com/chino/siglus/SiglusGameActivity.java")
+    if act.exists():
+        atxt = act.read_text(encoding="utf-8")
+        if "setupSoftKeyboardProxy()" not in atxt:
+            assert "        setupReaderOverlay();" in atxt, "setupReaderOverlay anchor not found in SiglusGameActivity.java"
+            atxt = atxt.replace(
+                "        setupReaderOverlay();",
+                "        setupReaderOverlay();\n        setupSoftKeyboardProxy();",
+                1,
+            )
+
+            assert "        pollReaderOverlay(false);" in atxt, "pollReaderOverlay anchor not found in SiglusGameActivity.java"
+            atxt = atxt.replace(
+                "        pollReaderOverlay(false);",
+                "        pollReaderOverlay(false);\n        pollSoftKeyboard(false);",
+                1,
+            )
+
+            # Re-open keyboard if user taps an editbox on screen while wantsSoftKeyboard is true
+            old_touch_end = "        NativeSiglus.touch(handle, phase, x, y);\n        return true;"
+            new_touch_end = (
+                "        NativeSiglus.touch(handle, phase, x, y);\n"
+                "        if (e.getActionMasked() == MotionEvent.ACTION_UP) {\n"
+                "            pollSoftKeyboard(true);\n"
+                "        }\n"
+                "        return true;"
+            )
+            if old_touch_end in atxt:
+                atxt = atxt.replace(old_touch_end, new_touch_end, 1)
+
+            ime_java = r"""
+    // ---- Android Soft Keyboard / IME Bridge (V20) ----
+    private View imeProxyView;
+    private boolean imeCurrentlyShown = false;
+    private int imePollCounter = 0;
+
+    private void sendNativeKeyTap(int code) {
+        if (handle != 0) {
+            NativeSiglus.keyDown(handle, code);
+            NativeSiglus.keyUp(handle, code);
+        }
+    }
+
+    private boolean handleSoftKeyEvent(android.view.KeyEvent event) {
+        if (handle == 0 || event == null) return false;
+        int action = event.getAction();
+        int keyCode = event.getKeyCode();
+        if (action == android.view.KeyEvent.ACTION_MULTIPLE) {
+            String chars = event.getCharacters();
+            if (chars != null && !chars.isEmpty()) {
+                NativeSiglus.textInput(handle, chars);
+                return true;
+            }
+            return false;
+        }
+        int mapped = 0;
+        switch (keyCode) {
+            case android.view.KeyEvent.KEYCODE_DEL: mapped = 0x08; break;
+            case android.view.KeyEvent.KEYCODE_FORWARD_DEL: mapped = 0x2E; break;
+            case android.view.KeyEvent.KEYCODE_ENTER:
+            case android.view.KeyEvent.KEYCODE_NUMPAD_ENTER: mapped = 0x0D; break;
+            case android.view.KeyEvent.KEYCODE_TAB: mapped = 0x09; break;
+            case android.view.KeyEvent.KEYCODE_DPAD_LEFT: mapped = 0x25; break;
+            case android.view.KeyEvent.KEYCODE_DPAD_RIGHT: mapped = 0x27; break;
+            case android.view.KeyEvent.KEYCODE_MOVE_HOME: mapped = 0x24; break;
+            case android.view.KeyEvent.KEYCODE_MOVE_END: mapped = 0x23; break;
+            default: break;
+        }
+        if (mapped != 0) {
+            if (action == android.view.KeyEvent.ACTION_DOWN) {
+                NativeSiglus.keyDown(handle, mapped);
+            } else if (action == android.view.KeyEvent.ACTION_UP) {
+                NativeSiglus.keyUp(handle, mapped);
+            }
+            return true;
+        }
+        if (action == android.view.KeyEvent.ACTION_DOWN) {
+            int uni = event.getUnicodeChar();
+            if (uni != 0 && !Character.isISOControl(uni)) {
+                NativeSiglus.textInput(handle, new String(Character.toChars(uni)));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void setupSoftKeyboardProxy() {
+        android.view.ViewGroup contentRoot = findViewById(android.R.id.content);
+        if (contentRoot == null) return;
+        imeProxyView = new View(this) {
+            @Override
+            public boolean onCheckIsTextEditor() {
+                return true;
+            }
+
+            @Override
+            public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {
+                outAttrs.inputType = android.text.InputType.TYPE_CLASS_TEXT
+                        | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                outAttrs.imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN
+                        | android.view.inputmethod.EditorInfo.IME_ACTION_DONE;
+                return new android.view.inputmethod.BaseInputConnection(this, false) {
+                    @Override
+                    public boolean commitText(CharSequence text, int newCursorPosition) {
+                        if (handle != 0) {
+                            NativeSiglus.imePreedit(handle, "", -1, -1);
+                            if (text != null && text.length() > 0) {
+                                NativeSiglus.textInput(handle, text.toString());
+                            }
+                        }
+                        return true;
+                    }
+
+                    @Override
+                    public boolean setComposingText(CharSequence text, int newCursorPosition) {
+                        if (handle != 0) {
+                            String s = text != null ? text.toString() : "";
+                            NativeSiglus.imePreedit(handle, s, 0, s.length());
+                        }
+                        return true;
+                    }
+
+                    @Override
+                    public boolean finishComposingText() {
+                        if (handle != 0) {
+                            NativeSiglus.imePreedit(handle, "", -1, -1);
+                        }
+                        return true;
+                    }
+
+                    @Override
+                    public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                        for (int i = 0; i < beforeLength; i++) {
+                            sendNativeKeyTap(0x08);
+                        }
+                        for (int i = 0; i < afterLength; i++) {
+                            sendNativeKeyTap(0x2E);
+                        }
+                        return true;
+                    }
+
+                    @Override
+                    public boolean sendKeyEvent(android.view.KeyEvent event) {
+                        if (handleSoftKeyEvent(event)) {
+                            return true;
+                        }
+                        return super.sendKeyEvent(event);
+                    }
+                };
+            }
+
+            @Override
+            public boolean onKeyDown(int keyCode, android.view.KeyEvent event) {
+                if (handleSoftKeyEvent(event)) return true;
+                return super.onKeyDown(keyCode, event);
+            }
+
+            @Override
+            public boolean onKeyUp(int keyCode, android.view.KeyEvent event) {
+                if (handleSoftKeyEvent(event)) return true;
+                return super.onKeyUp(keyCode, event);
+            }
+        };
+        imeProxyView.setFocusable(true);
+        imeProxyView.setFocusableInTouchMode(true);
+        imeProxyView.setAlpha(0f);
+        contentRoot.addView(imeProxyView, new android.widget.FrameLayout.LayoutParams(1, 1));
+    }
+
+    private void pollSoftKeyboard(boolean fromTouch) {
+        if (handle == 0 || imeProxyView == null) return;
+        imePollCounter++;
+        if (!fromTouch && (imePollCounter % 5) != 0) return;
+        boolean wants = NativeSiglus.wantsSoftKeyboard(handle);
+        if (wants && (!imeCurrentlyShown || fromTouch)) {
+            imeCurrentlyShown = true;
+            imeProxyView.post(() -> {
+                imeProxyView.requestFocus();
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.showSoftInput(imeProxyView, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+                }
+            });
+        } else if (!wants && imeCurrentlyShown) {
+            imeCurrentlyShown = false;
+            imeProxyView.post(() -> {
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.hideSoftInputFromWindow(imeProxyView.getWindowToken(), 0);
+                }
+                if (surfaceView != null) {
+                    surfaceView.requestFocus();
+                }
+                applyImmersive();
+            });
+        }
+    }
+"""
+            idx = atxt.rfind("}")
+            assert idx != -1
+            atxt = atxt[:idx] + ime_java + "}\n"
+            act.write_text(atxt, encoding="utf-8")
+            print("[patch] Wired Android Soft Keyboard IME bridge into SiglusGameActivity.java")
+
+
 if __name__ == "__main__":
     patch_gradle()
     patch_wgpu_android_limits()
@@ -2631,3 +2929,4 @@ if __name__ == "__main__":
     patch_reader_overlay_rust()
     patch_blurred_backdrop()
     patch_github_self_updater()
+    patch_soft_keyboard_ime()

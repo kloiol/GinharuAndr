@@ -6,10 +6,35 @@ import re
 from pathlib import Path
 
 
+def _detect_preinstalled_cmake_3x() -> str | None:
+    sdk_root = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or ""
+    if not sdk_root:
+        return None
+    cmake_dir = Path(sdk_root) / "cmake"
+    if not cmake_dir.is_dir():
+        return None
+    candidates: list[tuple[tuple[int, ...], str]] = []
+    for child in cmake_dir.iterdir():
+        if not child.is_dir() or not (child / "bin" / "cmake").exists() and not (child / "bin" / "cmake.exe").exists():
+            continue
+        parts = child.name.split(".")
+        if not all(p.isdigit() for p in parts):
+            continue
+        ver_tuple = tuple(int(p) for p in parts)
+        # Stay on CMake 3.x (>= 3.22.1) for full Android Gradle Plugin compatibility
+        if (3, 22, 1) <= ver_tuple < (4, 0, 0):
+            candidates.append((ver_tuple, child.name))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[-1][1]
+
+
 def patch_gradle():
     run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
     ver_code = 2000 + run_num
     ver_name = f"20.0.{run_num}"
+    ndk_ver = os.environ.get("SIGLUS_NDK_VERSION", "26.3.11579264").strip() or "26.3.11579264"
 
     settings = Path("siglus_rs/platform/android/settings.gradle.kts")
     if settings.exists():
@@ -17,7 +42,7 @@ def patch_gradle():
         mirror = 'maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }'
         if mirror not in txt:
             txt = txt.replace("mavenCentral()", mirror + "\n        mavenCentral()")
-            settings.write_text(txt, encoding="utf-8")
+            settings.write_text(txt, encoding="utf-8", newline="\n")
             print("[patch] Injected Google Maven Central mirror into settings.gradle.kts")
 
     app_gradle = Path("siglus_rs/platform/android/app/build.gradle.kts")
@@ -25,8 +50,102 @@ def patch_gradle():
         txt = app_gradle.read_text(encoding="utf-8")
         txt = re.sub(r"versionCode\s*=\s*\d+", f"versionCode = {ver_code}", txt, count=1)
         txt = re.sub(r'versionName\s*=\s*"[^"]*"', f'versionName = "{ver_name}"', txt, count=1)
-        app_gradle.write_text(txt, encoding="utf-8")
-        print(f"[patch] Patched app/build.gradle.kts -> versionCode={ver_code}, versionName={ver_name}")
+        # Align Gradle's JNI CMake NDK with cargo-ndk's NDK so CI doesn't download a second 1.6 GB NDK.
+        txt, ndk_subs = re.subn(r'ndkVersion\s*=\s*"[^"]*"', f'ndkVersion = "{ndk_ver}"', txt, count=1)
+        cmake_ver = _detect_preinstalled_cmake_3x()
+        cmake_anchor = 'path = file("src/main/cpp/CMakeLists.txt")'
+        if cmake_ver and cmake_anchor in txt and 'version = "' not in txt.split(cmake_anchor, 1)[1][:120]:
+            txt = txt.replace(
+                cmake_anchor,
+                f'{cmake_anchor}\n            version = "{cmake_ver}"',
+                1,
+            )
+            print(f"[patch] Configured preinstalled CMake {cmake_ver} in app/build.gradle.kts")
+        app_gradle.write_text(txt, encoding="utf-8", newline="\n")
+        print(
+            f"[patch] Patched app/build.gradle.kts -> versionCode={ver_code}, "
+            f"versionName={ver_name}, ndkVersion={ndk_ver} (updated={ndk_subs})"
+        )
+
+    gradle_props = Path("siglus_rs/platform/android/gradle.properties")
+    if gradle_props.exists():
+        ptxt = gradle_props.read_text(encoding="utf-8")
+        extra_props = []
+        if "org.gradle.daemon=" not in ptxt:
+            extra_props.append("org.gradle.daemon=false")
+        if "org.gradle.parallel=" not in ptxt:
+            extra_props.append("org.gradle.parallel=true")
+        if "org.gradle.caching=" not in ptxt:
+            extra_props.append("org.gradle.caching=true")
+        if extra_props:
+            ptxt = ptxt.rstrip() + "\n" + "\n".join(extra_props) + "\n"
+            gradle_props.write_text(ptxt, encoding="utf-8", newline="\n")
+            print(f"[patch] Enabled CI Gradle flags in gradle.properties: {', '.join(extra_props)}")
+
+
+def patch_android_build_speed():
+    """Skip redundant ThinLTO cdylib/staticlib/bin targets and avoid bundling a duplicate .so in jniLibs."""
+    for rel_manifest in [
+        "siglus_rs/crates/siglus_scene_vm/Cargo.toml",
+        "siglus_rs/crates/na_wmv_player/Cargo.toml",
+    ]:
+        p = Path(rel_manifest)
+        if p.exists():
+            txt = p.read_text(encoding="utf-8")
+            new_txt, n = re.subn(
+                r'crate-type\s*=\s*\[\s*"rlib"\s*,\s*"cdylib"\s*,\s*"staticlib"\s*\]',
+                'crate-type = ["rlib"]',
+                txt,
+                count=1,
+            )
+            if n:
+                p.write_text(new_txt, encoding="utf-8", newline="\n")
+                print(f'[patch] Trimmed unused cdylib/staticlib targets in {rel_manifest} -> crate-type = ["rlib"]')
+
+    launcher_toml = Path("siglus_rs/crates/game_launcher/Cargo.toml")
+    if launcher_toml.exists():
+        txt = launcher_toml.read_text(encoding="utf-8")
+        new_txt, n = re.subn(
+            r'crate-type\s*=\s*\[\s*"rlib"\s*,\s*"cdylib"\s*,\s*"staticlib"\s*\]',
+            'crate-type = ["cdylib"]',
+            txt,
+            count=1,
+        )
+        if n:
+            launcher_toml.write_text(new_txt, encoding="utf-8", newline="\n")
+            print('[patch] Trimmed unused rlib/staticlib targets in crates/game_launcher/Cargo.toml -> crate-type = ["cdylib"]')
+
+    pkg_sh = Path("siglus_rs/platform/scripts/package_android_apk.sh")
+    if pkg_sh.exists():
+        stxt = pkg_sh.read_text(encoding="utf-8")
+        changed = False
+
+        # 1. Build only the library target (--lib), skipping the desktop-only game_launcher_run binary ThinLTO pass.
+        old_build = 'build ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} -p "${LAUNCHER_CARGO_PKG}"'
+        new_build = 'build ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} --lib -p "${LAUNCHER_CARGO_PKG}"'
+        if old_build in stxt:
+            stxt = stxt.replace(old_build, new_build, 1)
+            changed = True
+
+        # 2. Rename (mv) libgame_launcher.so -> libsiglus.so instead of copying (cp),
+        #    so the APK doesn't bundle two identical ~20 MB Rust .so files.
+        old_cp = (
+            '  if [[ -f "${src}" ]]; then\n'
+            '    cp -f "${src}" "${dst}"\n'
+            '  fi'
+        )
+        new_mv = (
+            '  if [[ -f "${src}" && "${src}" != "${dst}" ]]; then\n'
+            '    mv -f "${src}" "${dst}"\n'
+            '  fi'
+        )
+        if old_cp in stxt:
+            stxt = stxt.replace(old_cp, new_mv, 1)
+            changed = True
+
+        if changed:
+            pkg_sh.write_text(stxt, encoding="utf-8", newline="\n")
+            print("[patch] Optimized package_android_apk.sh (--lib only + mv instead of duplicate .so cp)")
 
 
 def patch_wgpu_android_limits():
@@ -2922,6 +3041,7 @@ Java_com_chino_siglus_NativeSiglus_imePreedit(JNIEnv* env, jclass, jlong handle,
 
 if __name__ == "__main__":
     patch_gradle()
+    patch_android_build_speed()
     patch_wgpu_android_limits()
     patch_android_last_error()
     patch_orientation_blur_and_reader_menu()

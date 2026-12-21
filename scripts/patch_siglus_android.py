@@ -8,8 +8,8 @@ from pathlib import Path
 
 def patch_gradle():
     run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
-    ver_code = 1700 + run_num
-    ver_name = f"17.0.{run_num}"
+    ver_code = 1800 + run_num
+    ver_name = f"18.0.{run_num}"
 
     settings = Path("siglus_rs/platform/android/settings.gradle.kts")
     if settings.exists():
@@ -1020,7 +1020,7 @@ Java_com_chino_siglus_NativeSiglus_getReaderState(JNIEnv* env, jclass, jlong han
     private android.widget.LinearLayout readerMessagesBox;
     private android.widget.LinearLayout readerChoicesBox;
     private android.widget.FrameLayout readerAdvanceBtn;
-    private android.widget.TextView readerAdvanceSymbol;
+    private View readerAdvanceSymbol;
     private android.animation.ObjectAnimator readerPulseAnim;
     private android.graphics.Typeface readerTypeface = android.graphics.Typeface.DEFAULT;
     private android.widget.TextView readerTogglePill;
@@ -1081,40 +1081,43 @@ Java_com_chino_siglus_NativeSiglus_getReaderState(JNIEnv* env, jclass, jlong han
         readerLayer = new android.widget.LinearLayout(this);
         readerLayer.setOrientation(android.widget.LinearLayout.VERTICAL);
         readerLayer.setBackgroundColor(0x80000000 | readerOverlayRgb);
-        readerLayer.setPadding((int) (14 * dp), (int) (46 * dp), (int) (14 * dp), (int) (24 * dp));
+        readerLayer.setPadding(0, 0, 0, 0);
         readerLayer.setVisibility(View.GONE);
         readerLayer.setClickable(true);
 
-        // Scrollable stack of previous + current text cards
+        // Full-screen scrollable stack: previous + current text cards, followed at the bottom by choices or advance button
         readerScroll = new android.widget.ScrollView(this);
         readerScroll.setVerticalScrollBarEnabled(false);
         readerScroll.setFillViewport(true);
-        android.widget.LinearLayout.LayoutParams scrollLp = new android.widget.LinearLayout.LayoutParams(
-                android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f);
-        scrollLp.bottomMargin = (int) (12 * dp);
-        readerScroll.setLayoutParams(scrollLp);
+        readerScroll.setClipToPadding(false);
+        readerScroll.setPadding((int) (14 * dp), (int) (54 * dp), (int) (14 * dp), (int) (28 * dp));
+        readerScroll.setLayoutParams(new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+
+        android.widget.LinearLayout scrollContent = new android.widget.LinearLayout(this);
+        scrollContent.setOrientation(android.widget.LinearLayout.VERTICAL);
+        scrollContent.setGravity(android.view.Gravity.BOTTOM);
 
         readerMessagesBox = new android.widget.LinearLayout(this);
         readerMessagesBox.setOrientation(android.widget.LinearLayout.VERTICAL);
-        readerMessagesBox.setGravity(android.view.Gravity.BOTTOM);
-        readerMessagesBox.setPadding(0, (int) (8 * dp), 0, (int) (4 * dp));
-        readerScroll.addView(readerMessagesBox, new android.widget.FrameLayout.LayoutParams(
+        scrollContent.addView(readerMessagesBox, new android.widget.LinearLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-        readerLayer.addView(readerScroll);
 
-        // Choice buttons container (visible only when choices exist)
+        // Choice buttons container (inside scroll, 22dp below last text card)
         readerChoicesBox = new android.widget.LinearLayout(this);
         readerChoicesBox.setOrientation(android.widget.LinearLayout.VERTICAL);
         readerChoicesBox.setVisibility(View.GONE);
-        readerLayer.addView(readerChoicesBox, new android.widget.LinearLayout.LayoutParams(
+        android.widget.LinearLayout.LayoutParams choicesLp = new android.widget.LinearLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        choicesLp.topMargin = (int) (22 * dp);
+        scrollContent.addView(readerChoicesBox, choicesLp);
 
-        // Dedicated bottom advance button with slowly pulsing ↵ symbol (0% -> 100% -> 0% over 3s)
+        // Dedicated bottom advance button (inside scroll, 22dp below last text card) with pixel-centered pulsing ↵
         readerAdvanceBtn = new android.widget.FrameLayout(this);
         readerAdvanceBtn.setBackground(makeRoundedBox(btnFill, borderColor, 14f, 1.4f));
-        readerAdvanceBtn.setPadding((int) (16 * dp), (int) (10 * dp), (int) (16 * dp), (int) (10 * dp));
         readerAdvanceBtn.setOnClickListener(v -> {
             if (handle != 0) {
                 NativeSiglus.readerAdvance(handle);
@@ -1122,16 +1125,30 @@ Java_com_chino_siglus_NativeSiglus_getReaderState(JNIEnv* env, jclass, jlong han
             }
         });
 
-        readerAdvanceSymbol = new android.widget.TextView(this);
-        readerAdvanceSymbol.setText("\u21B5");
-        readerAdvanceSymbol.setTextColor(primaryText);
-        readerAdvanceSymbol.setTextSize(26f);
-        readerAdvanceSymbol.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        readerAdvanceSymbol.setGravity(android.view.Gravity.CENTER);
+        final int symColor = primaryText;
+        final float symSizePx = 26f * getResources().getDisplayMetrics().scaledDensity;
+        final android.graphics.Typeface symTf = readerTypeface;
+        readerAdvanceSymbol = new View(this) {
+            private final android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Rect bounds = new android.graphics.Rect();
+            {
+                p.setColor(symColor);
+                p.setTextSize(symSizePx);
+                p.setTypeface(android.graphics.Typeface.create(symTf, android.graphics.Typeface.BOLD));
+            }
+            @Override
+            protected void onDraw(android.graphics.Canvas canvas) {
+                super.onDraw(canvas);
+                String glyph = "\\u21B5";
+                p.getTextBounds(glyph, 0, glyph.length(), bounds);
+                float x = (getWidth() * 0.5f) - bounds.exactCenterX();
+                float y = (getHeight() * 0.5f) - bounds.exactCenterY();
+                canvas.drawText(glyph, x, y, p);
+            }
+        };
         readerAdvanceBtn.addView(readerAdvanceSymbol, new android.widget.FrameLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
-                android.view.Gravity.CENTER));
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT));
 
         readerPulseAnim = android.animation.ObjectAnimator.ofFloat(readerAdvanceSymbol, "alpha", 0.0f, 1.0f);
         readerPulseAnim.setDuration(1500L);
@@ -1140,9 +1157,16 @@ Java_com_chino_siglus_NativeSiglus_getReaderState(JNIEnv* env, jclass, jlong han
         readerPulseAnim.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
         readerPulseAnim.start();
 
-        readerLayer.addView(readerAdvanceBtn, new android.widget.LinearLayout.LayoutParams(
+        android.widget.LinearLayout.LayoutParams advLp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                (int) (54 * dp));
+        advLp.topMargin = (int) (22 * dp);
+        scrollContent.addView(readerAdvanceBtn, advLp);
+
+        readerScroll.addView(scrollContent, new android.widget.FrameLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+        readerLayer.addView(readerScroll);
 
         contentRoot.addView(readerLayer, new android.widget.FrameLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1153,6 +1177,7 @@ Java_com_chino_siglus_NativeSiglus_getReaderState(JNIEnv* env, jclass, jlong han
         readerTogglePill.setText("Original UI");
         readerTogglePill.setTextColor(0xE0FFFFFF);
         readerTogglePill.setTextSize(12f);
+        readerTogglePill.setTypeface(readerTypeface);
         readerTogglePill.setBackground(makeRoundedBox(0x66000000, 0x66FFFFFF, 14f, 1f));
         readerTogglePill.setPadding((int) (12 * dp), (int) (6 * dp), (int) (12 * dp), (int) (6 * dp));
         readerTogglePill.setVisibility(View.GONE);
@@ -1345,6 +1370,21 @@ def patch_reader_overlay_rust():
     if rt_mod.exists():
         txt = rt_mod.read_text(encoding="utf-8")
         if "HIDE_NATIVE_READER_UI" not in txt:
+            # 2a0. Hide in-game mouse cursor while Reader Overlay is active
+            old_cursor_guard = (
+                "    fn append_mouse_cursor_sprite(&mut self, list: &mut Vec<RenderSprite>) {\n"
+                "        if !self.globals.script.cursor_runtime_visible || self.globals.script.cursor_disp_off {"
+            )
+            new_cursor_guard = (
+                "    fn append_mouse_cursor_sprite(&mut self, list: &mut Vec<RenderSprite>) {\n"
+                "        if !self.globals.script.cursor_runtime_visible\n"
+                "            || self.globals.script.cursor_disp_off\n"
+                "            || hide_native_reader_ui()\n"
+                "        {"
+            )
+            assert old_cursor_guard in txt, "append_mouse_cursor_sprite guard not found in runtime/mod.rs"
+            txt = txt.replace(old_cursor_guard, new_cursor_guard, 1)
+
             # 2a. Suppress append_mwnd_embedded_groups
             old_mwnd_emb = (
                 "    if ctx.globals.script.mwnd_disp_off_flag\n"

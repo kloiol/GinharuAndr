@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Applies Android compatibility & diagnostic patches to cloned xmoezzz/siglus_rs."""
+"""Applies Android compatibility, diagnostic, and orientation-picker patches to cloned xmoezzz/siglus_rs."""
 
 import os
 import re
@@ -8,8 +8,8 @@ from pathlib import Path
 
 def patch_gradle():
     run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
-    ver_code = 1100 + run_num
-    ver_name = f"11.0.{run_num}"
+    ver_code = 1200 + run_num
+    ver_name = f"12.0.{run_num}"
 
     settings = Path("siglus_rs/platform/android/settings.gradle.kts")
     if settings.exists():
@@ -161,7 +161,172 @@ Java_com_chino_siglus_NativeSiglus_getLastError(JNIEnv* env, jclass) {
             print("[patch] Upgraded SiglusGameActivity.java to show exact AlertDialog error")
 
 
+def patch_orientation_picker():
+    # 1. AndroidManifest.xml: allow runtime orientation selection without landscape flash
+    manifest = Path("siglus_rs/platform/android/app/src/main/AndroidManifest.xml")
+    if manifest.exists():
+        txt = manifest.read_text(encoding="utf-8")
+        if 'android:screenOrientation="sensorLandscape"' in txt:
+            txt = txt.replace(
+                'android:screenOrientation="sensorLandscape"',
+                'android:screenOrientation="unspecified"',
+            )
+            manifest.write_text(txt, encoding="utf-8")
+            print("[patch] Updated AndroidManifest.xml to allow dynamic game orientation")
+
+    # 2. LauncherActivity.java: add Orientation option in long-press menu & pass via Intent
+    launcher = Path("siglus_rs/platform/android/app/src/main/java/com/chino/siglus/LauncherActivity.java")
+    if launcher.exists():
+        txt = launcher.read_text(encoding="utf-8")
+        if "siglus_orientation_prefs" not in txt:
+            old_siglus_launch = (
+                "                LaunchConfig.write(this, e.rootPath);\n"
+                "                startActivity(new Intent(this, SiglusGameActivity.class));"
+            )
+            new_siglus_launch = (
+                "                LaunchConfig.write(this, e.rootPath);\n"
+                "                Intent siglusIntent = new Intent(this, SiglusGameActivity.class);\n"
+                '                siglusIntent.putExtra("screen_orientation", getOrientation(e.id));\n'
+                "                startActivity(siglusIntent);"
+            )
+            assert old_siglus_launch in txt, "Expected SiglusGameActivity launch snippet not found"
+            txt = txt.replace(old_siglus_launch, new_siglus_launch, 1)
+
+            old_fb_launch = '                it.putExtra(FramebufferGameActivity.EXTRA_TITLE, e.title);\n                startActivity(it);'
+            new_fb_launch = (
+                '                it.putExtra(FramebufferGameActivity.EXTRA_TITLE, e.title);\n'
+                '                it.putExtra("screen_orientation", getOrientation(e.id));\n'
+                "                startActivity(it);"
+            )
+            if old_fb_launch in txt:
+                txt = txt.replace(old_fb_launch, new_fb_launch, 1)
+
+            old_menu = (
+                '        List<String> actions = new ArrayList<>();\n'
+                '        actions.add("Play");\n'
+                '        if (!e.nlsOptions.isEmpty()) {\n'
+                '            actions.add("Text Encoding (" + e.nlsLabel() + ")");\n'
+                '        }\n'
+                '        actions.add("Remove from Library");\n'
+                '\n'
+                '        new AlertDialog.Builder(this)\n'
+                '                .setTitle(e.title)\n'
+                '                .setItems(actions.toArray(new String[0]), (d, which) -> {\n'
+                '                    String action = actions.get(which);\n'
+                '                    if (action.equals("Play")) {\n'
+                '                        onGameClicked(e);\n'
+                '                    } else if (action.startsWith("Text Encoding")) {\n'
+                '                        chooseNls(e);\n'
+                '                    } else {\n'
+                '                        confirmRemove(e);\n'
+                '                    }\n'
+                '                })'
+            )
+            new_menu = (
+                '        List<String> actions = new ArrayList<>();\n'
+                '        actions.add("Play");\n'
+                '        actions.add("Orientation (" + orientationLabel(e.id) + ")");\n'
+                '        if (!e.nlsOptions.isEmpty()) {\n'
+                '            actions.add("Text Encoding (" + e.nlsLabel() + ")");\n'
+                '        }\n'
+                '        actions.add("Remove from Library");\n'
+                '\n'
+                '        new AlertDialog.Builder(this)\n'
+                '                .setTitle(e.title)\n'
+                '                .setItems(actions.toArray(new String[0]), (d, which) -> {\n'
+                '                    String action = actions.get(which);\n'
+                '                    if (action.equals("Play")) {\n'
+                '                        onGameClicked(e);\n'
+                '                    } else if (action.startsWith("Orientation")) {\n'
+                '                        chooseOrientation(e);\n'
+                '                    } else if (action.startsWith("Text Encoding")) {\n'
+                '                        chooseNls(e);\n'
+                '                    } else {\n'
+                '                        confirmRemove(e);\n'
+                '                    }\n'
+                '                })'
+            )
+            assert old_menu in txt, "Expected long-press menu snippet not found"
+            txt = txt.replace(old_menu, new_menu, 1)
+
+            orient_helpers = """
+    private String getOrientation(String gameId) {
+        if (gameId == null) return "landscape";
+        return getSharedPreferences("siglus_orientation_prefs", MODE_PRIVATE)
+                .getString("orient_" + gameId, "landscape");
+    }
+
+    private void setOrientation(String gameId, String mode) {
+        if (gameId == null) return;
+        getSharedPreferences("siglus_orientation_prefs", MODE_PRIVATE)
+                .edit()
+                .putString("orient_" + gameId, mode)
+                .apply();
+    }
+
+    private String orientationLabel(String gameId) {
+        String mode = getOrientation(gameId);
+        if ("portrait".equals(mode)) return "Portrait";
+        if ("auto".equals(mode)) return "Auto";
+        return "Landscape";
+    }
+
+    private void chooseOrientation(GameEntry e) {
+        final String[] modes = new String[] { "landscape", "portrait", "auto" };
+        final String[] labels = new String[] { "Landscape", "Portrait (Vertical)", "Auto (Follow Device)" };
+        String current = getOrientation(e.id);
+        int checked = 0;
+        for (int i = 0; i < modes.length; i++) {
+            if (modes[i].equals(current)) {
+                checked = i;
+                break;
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Screen Orientation")
+                .setSingleChoiceItems(labels, checked, (dlg, which) -> {
+                    dlg.dismiss();
+                    setOrientation(e.id, modes[which]);
+                    Toast.makeText(this, "Orientation: " + labels[which], Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+"""
+            idx = txt.rfind("}")
+            assert idx != -1
+            txt = txt[:idx] + orient_helpers + "}\n"
+            launcher.write_text(txt, encoding="utf-8")
+            print("[patch] Added per-game Orientation picker to LauncherActivity.java")
+
+    # 3. SiglusGameActivity.java & FramebufferGameActivity.java: apply requested orientation in onCreate
+    orient_snippet = (
+        "        super.onCreate(savedInstanceState);\n"
+        '        String reqOrient = getIntent() != null ? getIntent().getStringExtra("screen_orientation") : null;\n'
+        '        if ("portrait".equals(reqOrient)) {\n'
+        "            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);\n"
+        '        } else if ("auto".equals(reqOrient)) {\n'
+        "            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER);\n"
+        "        } else {\n"
+        "            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);\n"
+        "        }"
+    )
+    for rel in [
+        "siglus_rs/platform/android/app/src/main/java/com/chino/siglus/SiglusGameActivity.java",
+        "siglus_rs/platform/android/app/src/main/java/com/chino/siglus/FramebufferGameActivity.java",
+    ]:
+        p = Path(rel)
+        if p.exists():
+            txt = p.read_text(encoding="utf-8")
+            if "screen_orientation" not in txt:
+                assert "        super.onCreate(savedInstanceState);" in txt, f"onCreate not found in {rel}"
+                txt = txt.replace("        super.onCreate(savedInstanceState);", orient_snippet, 1)
+                p.write_text(txt, encoding="utf-8")
+                print(f"[patch] Applied dynamic orientation handling in {p.name}")
+
+
 if __name__ == "__main__":
     patch_gradle()
     patch_wgpu_android_limits()
     patch_android_last_error()
+    patch_orientation_picker()

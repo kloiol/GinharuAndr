@@ -8,8 +8,8 @@ from pathlib import Path
 
 def patch_gradle():
     run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
-    ver_code = 1800 + run_num
-    ver_name = f"18.0.{run_num}"
+    ver_code = 1900 + run_num
+    ver_name = f"19.0.{run_num}"
 
     settings = Path("siglus_rs/platform/android/settings.gradle.kts")
     if settings.exists():
@@ -2308,6 +2308,320 @@ impl Renderer {
     print("[patch] Added multi-pass separable Gaussian backdrop blur to render/mod.rs")
 
 
+
+def patch_github_self_updater():
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+
+    # 1. Add INTERNET + REQUEST_INSTALL_PACKAGES permissions and FileProvider to AndroidManifest.xml
+    manifest = Path("siglus_rs/platform/android/app/src/main/AndroidManifest.xml")
+    if manifest.exists():
+        mtxt = manifest.read_text(encoding="utf-8")
+        if "android.permission.INTERNET" not in mtxt:
+            mtxt = mtxt.replace(
+                '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+                (
+                    '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n'
+                    '    <uses-permission android:name="android.permission.INTERNET" />\n'
+                    '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />'
+                ),
+                1,
+            )
+        if "androidx.core.content.FileProvider" not in mtxt:
+            provider_xml = (
+                '        <provider\n'
+                '            android:name="androidx.core.content.FileProvider"\n'
+                '            android:authorities="${applicationId}.fileprovider"\n'
+                '            android:exported="false"\n'
+                '            android:grantUriPermissions="true">\n'
+                '            <meta-data\n'
+                '                android:name="android.support.FILE_PROVIDER_PATHS"\n'
+                '                android:resource="@xml/update_file_paths" />\n'
+                '        </provider>\n\n'
+                '    </application>'
+            )
+            assert "    </application>" in mtxt, "</application> not found in AndroidManifest.xml"
+            mtxt = mtxt.replace("    </application>", provider_xml, 1)
+        manifest.write_text(mtxt, encoding="utf-8")
+        print("[patch] Added INTERNET, REQUEST_INSTALL_PACKAGES & FileProvider to AndroidManifest.xml")
+
+    # 2. Write res/xml/update_file_paths.xml for FileProvider cache-path
+    paths_xml = Path("siglus_rs/platform/android/app/src/main/res/xml/update_file_paths.xml")
+    paths_xml.parent.mkdir(parents=True, exist_ok=True)
+    paths_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<paths>\n'
+        '    <cache-path name="updates" path="." />\n'
+        '</paths>\n',
+        encoding="utf-8",
+    )
+    print("[patch] Created res/xml/update_file_paths.xml")
+
+    # 3. Inject GitHub Releases auto-updater into LauncherActivity.java
+    launcher = Path("siglus_rs/platform/android/app/src/main/java/com/chino/siglus/LauncherActivity.java")
+    if launcher.exists():
+        ltxt = launcher.read_text(encoding="utf-8")
+        if "checkGithubUpdates()" not in ltxt:
+            anchor = (
+                "        emptyView.setOnClickListener(v -> startImportFlow());\n\n"
+                "        refresh();"
+            )
+            assert anchor in ltxt, "LauncherActivity onCreate refresh() anchor not found"
+            ltxt = ltxt.replace(
+                anchor,
+                anchor + "\n        checkGithubUpdates();",
+                1,
+            )
+
+            safe_repo = repo.replace("\\", "").replace('"', "")
+            updater_java = f"""
+    // ---- GitHub Releases Self-Updater (V19) ----
+    private static final String GITHUB_UPDATE_REPO = "{safe_repo}";
+    private java.io.File pendingInstallApk = null;
+
+    private String getInstalledVersionName() {{
+        try {{
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return pi != null && pi.versionName != null ? pi.versionName : "0.0.0";
+        }} catch (Throwable t) {{
+            return "0.0.0";
+        }}
+    }}
+
+    private static int[] parseSemver(String raw) {{
+        if (raw == null) return new int[] {{ 0, 0, 0 }};
+        String s = raw.trim();
+        if (s.startsWith("v") || s.startsWith("V")) s = s.substring(1);
+        int dash = s.indexOf('-');
+        if (dash >= 0) s = s.substring(0, dash);
+        String[] parts = s.split("\\\\.");
+        int[] out = new int[] {{ 0, 0, 0 }};
+        for (int i = 0; i < Math.min(3, parts.length); i++) {{
+            try {{
+                out[i] = Integer.parseInt(parts[i].replaceAll("[^0-9]", ""));
+            }} catch (Throwable ignored) {{}}
+        }}
+        return out;
+    }}
+
+    private static boolean isVersionNewer(String remoteTag, String localVer) {{
+        int[] r = parseSemver(remoteTag);
+        int[] l = parseSemver(localVer);
+        for (int i = 0; i < 3; i++) {{
+            if (r[i] != l[i]) return r[i] > l[i];
+        }}
+        return false;
+    }}
+
+    private void checkGithubUpdates() {{
+        if (GITHUB_UPDATE_REPO.isEmpty() || !GITHUB_UPDATE_REPO.contains("/")) {{
+            return;
+        }}
+        // Clean up any previously downloaded APK from cache
+        try {{
+            java.io.File oldApk = new java.io.File(getCacheDir(), "update.apk");
+            if (oldApk.exists()) oldApk.delete();
+        }} catch (Throwable ignored) {{}}
+
+        final String installedVer = getInstalledVersionName();
+        worker.execute(() -> {{
+            java.net.HttpURLConnection conn = null;
+            try {{
+                java.net.URL url = new java.net.URL("https://api.github.com/repos/" + GITHUB_UPDATE_REPO + "/releases/latest");
+                conn = (java.net.HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(8000);
+                conn.setRequestProperty("Accept", "application/vnd.github+json");
+                conn.setRequestProperty("User-Agent", "SiglusAndroidUpdater/1.0");
+                if (conn.getResponseCode() != 200) return;
+
+                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                try (java.io.InputStream in = conn.getInputStream()) {{
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) baos.write(buf, 0, n);
+                }}
+                org.json.JSONObject rel = new org.json.JSONObject(baos.toString("UTF-8"));
+                String tag = rel.optString("tag_name", "").trim();
+                if (tag.isEmpty() || !isVersionNewer(tag, installedVer)) {{
+                    return;
+                }}
+
+                org.json.JSONArray assets = rel.optJSONArray("assets");
+                String apkUrl = null;
+                String apkName = "update.apk";
+                if (assets != null) {{
+                    for (int i = 0; i < assets.length(); i++) {{
+                        org.json.JSONObject a = assets.optJSONObject(i);
+                        if (a == null) continue;
+                        String name = a.optString("name", "");
+                        String dl = a.optString("browser_download_url", "");
+                        if (name.toLowerCase(java.util.Locale.ROOT).endsWith(".apk") && !dl.isEmpty()) {{
+                            apkUrl = dl;
+                            apkName = name;
+                            break;
+                        }}
+                    }}
+                }}
+                if (apkUrl == null) return;
+
+                final String finalTag = tag;
+                final String finalUrl = apkUrl;
+                final String finalName = apkName;
+                runOnUiThread(() -> {{
+                    if (isFinishing() || isDestroyed()) return;
+                    new AlertDialog.Builder(this)
+                            .setTitle("Update Available (" + finalTag + ")")
+                            .setMessage("Installed: v" + installedVer + "\\nLatest on GitHub: " + finalTag + "\\n\\nDownload and install " + finalName + " now?")
+                            .setPositiveButton("Update Now", (dlg, which) -> downloadAndInstallApk(finalUrl, finalTag))
+                            .setNegativeButton("Later", null)
+                            .show();
+                }});
+            }} catch (Throwable ignored) {{
+                // Offline or private repo: fail silently
+            }} finally {{
+                if (conn != null) conn.disconnect();
+            }}
+        }});
+    }}
+
+    private void downloadAndInstallApk(String apkUrl, String tag) {{
+        float dp = getResources().getDisplayMetrics().density;
+        android.widget.LinearLayout box = new android.widget.LinearLayout(this);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        int pad = (int) (24 * dp);
+        box.setPadding(pad, pad, pad, pad);
+
+        android.widget.TextView statusTv = new android.widget.TextView(this);
+        statusTv.setText("Downloading " + tag + "...");
+        box.addView(statusTv);
+
+        android.widget.ProgressBar bar = new android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setIndeterminate(true);
+        bar.setMax(100);
+        android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) (12 * dp);
+        box.addView(bar, lp);
+
+        AlertDialog progressDlg = new AlertDialog.Builder(this)
+                .setTitle("Updating App")
+                .setView(box)
+                .setCancelable(false)
+                .create();
+        progressDlg.show();
+
+        worker.execute(() -> {{
+            java.io.File outFile = new java.io.File(getCacheDir(), "update.apk");
+            java.net.HttpURLConnection conn = null;
+            try {{
+                String curUrl = apkUrl;
+                for (int hops = 0; hops < 6; hops++) {{
+                    java.net.URL u = new java.net.URL(curUrl);
+                    conn = (java.net.HttpURLConnection) u.openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(10000);
+                    conn.setReadTimeout(30000);
+                    conn.setRequestProperty("User-Agent", "SiglusAndroidUpdater/1.0");
+                    int code = conn.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {{
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (loc == null || loc.isEmpty()) throw new RuntimeException("Empty redirect");
+                        curUrl = loc;
+                        continue;
+                    }}
+                    if (code != 200) throw new RuntimeException("HTTP " + code);
+                    break;
+                }}
+
+                long total = conn.getContentLengthLong();
+                try (java.io.InputStream in = conn.getInputStream();
+                     java.io.FileOutputStream out = new java.io.FileOutputStream(outFile)) {{
+                    byte[] buf = new byte[32768];
+                    long downloaded = 0;
+                    int lastPct = -1;
+                    int n;
+                    while ((n = in.read(buf)) > 0) {{
+                        out.write(buf, 0, n);
+                        downloaded += n;
+                        if (total > 0) {{
+                            int pct = (int) Math.min(100, (downloaded * 100L) / total);
+                            if (pct != lastPct) {{
+                                lastPct = pct;
+                                final int pVal = pct;
+                                runOnUiThread(() -> {{
+                                    bar.setIndeterminate(false);
+                                    bar.setProgress(pVal);
+                                    statusTv.setText("Downloading " + tag + "... " + pVal + "%");
+                                }});
+                            }}
+                        }}
+                    }}
+                }}
+
+                runOnUiThread(() -> {{
+                    progressDlg.dismiss();
+                    launchApkInstaller(outFile);
+                }});
+            }} catch (Throwable t) {{
+                runOnUiThread(() -> {{
+                    progressDlg.dismiss();
+                    Toast.makeText(this, "Update download failed: " + t.getMessage(), Toast.LENGTH_LONG).show();
+                }});
+            }} finally {{
+                if (conn != null) conn.disconnect();
+            }}
+        }});
+    }}
+
+    private void launchApkInstaller(java.io.File apkFile) {{
+        if (apkFile == null || !apkFile.exists()) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {{
+            pendingInstallApk = apkFile;
+            new AlertDialog.Builder(this)
+                    .setTitle("Allow App Updates")
+                    .setMessage("Please enable \\"Allow from this source\\" so the app can install downloaded updates directly.")
+                    .setPositiveButton("Open Settings", (d, w) -> {{
+                        Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + getPackageName()));
+                        startActivity(permIntent);
+                    }})
+                    .setNegativeButton("Cancel", null)
+                    .show();
+            return;
+        }}
+        Uri uri = androidx.core.content.FileProvider.getUriForFile(
+                this, getPackageName() + ".fileprovider", apkFile);
+        Intent install = new Intent(Intent.ACTION_VIEW);
+        install.setDataAndType(uri, "application/vnd.android.package-archive");
+        install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        startActivity(install);
+    }}
+"""
+            idx = ltxt.rfind("}")
+            assert idx != -1
+            ltxt = ltxt[:idx] + updater_java + "}\n"
+
+            # Also resume pending install automatically in onResume() after user grants unknown-sources permission
+            old_resume = "        if (layoutManager != null) layoutManager.setSpanCount(spanCount());\n        refresh();"
+            new_resume = (
+                "        if (layoutManager != null) layoutManager.setSpanCount(spanCount());\n"
+                "        refresh();\n"
+                "        if (pendingInstallApk != null && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || getPackageManager().canRequestPackageInstalls())) {\n"
+                "            java.io.File f = pendingInstallApk;\n"
+                "            pendingInstallApk = null;\n"
+                "            launchApkInstaller(f);\n"
+                "        }"
+            )
+            assert old_resume in ltxt, "LauncherActivity onResume anchor not found"
+            ltxt = ltxt.replace(old_resume, new_resume, 1)
+
+            launcher.write_text(ltxt, encoding="utf-8")
+            print(f"[patch] Added GitHub Releases self-updater (repo={safe_repo or '<unset>'}) to LauncherActivity.java")
+
+
 if __name__ == "__main__":
     patch_gradle()
     patch_wgpu_android_limits()
@@ -2316,3 +2630,4 @@ if __name__ == "__main__":
     patch_background_pause()
     patch_reader_overlay_rust()
     patch_blurred_backdrop()
+    patch_github_self_updater()

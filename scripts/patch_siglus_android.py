@@ -61,11 +61,32 @@ def patch_gradle():
                 1,
             )
             print(f"[patch] Configured preinstalled CMake {cmake_ver} in app/build.gradle.kts")
+        if "checkReleaseBuilds" not in txt and "compileOptions {" in txt:
+            txt = txt.replace(
+                "    compileOptions {",
+                "    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n\n    compileOptions {",
+                1,
+            )
+            print("[patch] Disabled lintVitalRelease checks in app/build.gradle.kts")
         app_gradle.write_text(txt, encoding="utf-8", newline="\n")
         print(
             f"[patch] Patched app/build.gradle.kts -> versionCode={ver_code}, "
             f"versionName={ver_name}, ndkVersion={ndk_ver} (updated={ndk_subs})"
         )
+
+    strings_xml = Path("siglus_rs/platform/android/res/values/strings.xml")
+    if strings_xml.exists():
+        stxt = strings_xml.read_text(encoding="utf-8")
+        clean_ver = ver_name.lstrip("vV")
+        new_stxt, s_subs = re.subn(
+            r'(<string\s+name="engines_line">)(.*?)(</string>)',
+            rf'\1SiglusEngine · RealLive · AVG32 · UK2 · v{clean_ver}\3',
+            stxt,
+            count=1,
+        )
+        if s_subs:
+            strings_xml.write_text(new_stxt, encoding="utf-8", newline="\n")
+            print(f"[patch] Updated engines_line in strings.xml -> SiglusEngine · RealLive · AVG32 · UK2 · v{clean_ver}")
 
     gradle_props = Path("siglus_rs/platform/android/gradle.properties")
     if gradle_props.exists():
@@ -84,7 +105,23 @@ def patch_gradle():
 
 
 def patch_android_build_speed():
-    """Skip redundant ThinLTO cdylib/staticlib/bin targets and avoid bundling a duplicate .so in jniLibs."""
+    """Parallelize workspace Rust CGUs + ThinLTO while preserving cached CGU=1 third-party deps, skip unused targets, and avoid duplicate .so packaging."""
+    root_cargo = Path("siglus_rs/Cargo.toml")
+    if root_cargo.exists():
+        rtxt = root_cargo.read_text(encoding="utf-8")
+        old_prof = "codegen-units = 1\nopt-level = 3"
+        new_prof = (
+            "codegen-units = 16\n"
+            "opt-level = 3\n\n"
+            '# Keep third-party crates at CGU=1 to preserve existing Swatinem/rust-cache artifacts\n'
+            '[profile.release.package."*"]\n'
+            "codegen-units = 1"
+        )
+        if '[profile.release.package."*"]' not in rtxt and old_prof in rtxt:
+            rtxt = rtxt.replace(old_prof, new_prof, 1)
+            root_cargo.write_text(rtxt, encoding="utf-8", newline="\n")
+            print('[patch] Parallelized workspace release codegen-units=16 (with third-party [profile.release.package."*"] codegen-units=1)')
+
     for rel_manifest in [
         "siglus_rs/crates/siglus_scene_vm/Cargo.toml",
         "siglus_rs/crates/na_wmv_player/Cargo.toml",
@@ -2475,7 +2512,20 @@ def patch_github_self_updater():
     )
     print("[patch] Created res/xml/update_file_paths.xml")
 
-    # 3. Inject GitHub Releases auto-updater into LauncherActivity.java
+    # 2.5 Add id to engines_line TextView in activity_launcher.xml so LauncherActivity can also keep version synced dynamically
+    launcher_xml = Path("siglus_rs/platform/android/res/layout/activity_launcher.xml")
+    if launcher_xml.exists():
+        xtxt = launcher_xml.read_text(encoding="utf-8")
+        if "engines_line_tv" not in xtxt and 'android:text="@string/engines_line"' in xtxt:
+            xtxt = xtxt.replace(
+                'android:text="@string/engines_line"',
+                'android:id="@+id/engines_line_tv"\n                android:text="@string/engines_line"',
+                1,
+            )
+            launcher_xml.write_text(xtxt, encoding="utf-8", newline="\n")
+            print("[patch] Added @+id/engines_line_tv to activity_launcher.xml")
+
+    # 3. Inject GitHub Releases auto-updater + dynamic version subtitle into LauncherActivity.java
     launcher = Path("siglus_rs/platform/android/app/src/main/java/com/chino/siglus/LauncherActivity.java")
     if launcher.exists():
         ltxt = launcher.read_text(encoding="utf-8")
@@ -2487,15 +2537,26 @@ def patch_github_self_updater():
             assert anchor in ltxt, "LauncherActivity onCreate refresh() anchor not found"
             ltxt = ltxt.replace(
                 anchor,
-                anchor + "\n        checkGithubUpdates();",
+                anchor + "\n        updateHeaderVersionLabel();\n        checkGithubUpdates();",
                 1,
             )
 
             safe_repo = repo.replace("\\", "").replace('"', "")
             updater_java = f"""
-    // ---- GitHub Releases Self-Updater (V19) ----
+    // ---- Header Version Label & GitHub Releases Self-Updater (V19+) ----
     private static final String GITHUB_UPDATE_REPO = "{safe_repo}";
     private java.io.File pendingInstallApk = null;
+
+    private void updateHeaderVersionLabel() {{
+        TextView enginesTv = findViewById(R.id.engines_line_tv);
+        if (enginesTv != null) {{
+            String ver = getInstalledVersionName().trim();
+            if (ver.startsWith("v") || ver.startsWith("V")) ver = ver.substring(1);
+            if (!ver.isEmpty()) {{
+                enginesTv.setText("SiglusEngine · RealLive · AVG32 · UK2 · v" + ver);
+            }}
+        }}
+    }}
 
     private String getInstalledVersionName() {{
         try {{

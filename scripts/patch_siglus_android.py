@@ -8,8 +8,8 @@ from pathlib import Path
 
 def patch_gradle():
     run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
-    ver_code = 1000 + run_num
-    ver_name = f"10.0.{run_num}"
+    ver_code = 1100 + run_num
+    ver_name = f"11.0.{run_num}"
 
     settings = Path("siglus_rs/platform/android/settings.gradle.kts")
     if settings.exists():
@@ -150,7 +150,7 @@ Java_com_chino_siglus_NativeSiglus_getLastError(JNIEnv* env, jclass) {
             '                .setTitle("Engine Startup Error")\n'
             "                .setMessage(detail)\n"
             "                .setCancelable(false)\n"
-            '                .setPositiveButton("OK", (d, w) -> finish())\n'
+            '                .setPositiveButton("OK", (dlg, which) -> finish())\n'
             "                .show();\n"
             "            return;\n"
             "        }"

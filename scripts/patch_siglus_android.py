@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Applies Android compatibility, diagnostic, orientation, background-pause, and blurred-backdrop patches to cloned xmoezzz/siglus_rs."""
+"""Applies Android compatibility, diagnostic, orientation, background-pause, separable Gaussian blurred-backdrop, and mobile Reader Overlay patches to cloned xmoezzz/siglus_rs."""
 
 import os
 import re
@@ -8,8 +8,8 @@ from pathlib import Path
 
 def patch_gradle():
     run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
-    ver_code = 1400 + run_num
-    ver_name = f"14.0.{run_num}"
+    ver_code = 1600 + run_num
+    ver_name = f"16.0.{run_num}"
 
     settings = Path("siglus_rs/platform/android/settings.gradle.kts")
     if settings.exists():
@@ -161,7 +161,7 @@ Java_com_chino_siglus_NativeSiglus_getLastError(JNIEnv* env, jclass) {
             print("[patch] Upgraded SiglusGameActivity.java to show exact AlertDialog error")
 
 
-def patch_orientation_picker():
+def patch_orientation_blur_and_reader_menu():
     manifest = Path("siglus_rs/platform/android/app/src/main/AndroidManifest.xml")
     if manifest.exists():
         txt = manifest.read_text(encoding="utf-8")
@@ -185,6 +185,9 @@ def patch_orientation_picker():
                 "                LaunchConfig.write(this, e.rootPath);\n"
                 "                Intent siglusIntent = new Intent(this, SiglusGameActivity.class);\n"
                 '                siglusIntent.putExtra("screen_orientation", getOrientation(e.id));\n'
+                '                siglusIntent.putExtra("backdrop_blur_strength", getBlurStrength(e.id));\n'
+                '                siglusIntent.putExtra("reader_overlay_enabled", isReaderEnabled(e.id));\n'
+                '                siglusIntent.putExtra("reader_overlay_color", getReaderColor(e.id));\n'
                 "                startActivity(siglusIntent);"
             )
             assert old_siglus_launch in txt, "Expected SiglusGameActivity launch snippet not found"
@@ -224,6 +227,8 @@ def patch_orientation_picker():
                 '        List<String> actions = new ArrayList<>();\n'
                 '        actions.add("Play");\n'
                 '        actions.add("Orientation (" + orientationLabel(e.id) + ")");\n'
+                '        actions.add("Backdrop Blur (" + blurLabel(e.id) + ")");\n'
+                '        actions.add("Reader Overlay (" + readerLabel(e.id) + ")");\n'
                 '        if (!e.nlsOptions.isEmpty()) {\n'
                 '            actions.add("Text Encoding (" + e.nlsLabel() + ")");\n'
                 '        }\n'
@@ -237,6 +242,10 @@ def patch_orientation_picker():
                 '                        onGameClicked(e);\n'
                 '                    } else if (action.startsWith("Orientation")) {\n'
                 '                        chooseOrientation(e);\n'
+                '                    } else if (action.startsWith("Backdrop Blur")) {\n'
+                '                        chooseBackdropBlur(e);\n'
+                '                    } else if (action.startsWith("Reader Overlay")) {\n'
+                '                        chooseReaderOverlay(e);\n'
                 '                    } else if (action.startsWith("Text Encoding")) {\n'
                 '                        chooseNls(e);\n'
                 '                    } else {\n'
@@ -247,7 +256,7 @@ def patch_orientation_picker():
             assert old_menu in txt, "Expected long-press menu snippet not found"
             txt = txt.replace(old_menu, new_menu, 1)
 
-            orient_helpers = """
+            helpers = """
     private String getOrientation(String gameId) {
         if (gameId == null) return "landscape";
         return getSharedPreferences("siglus_orientation_prefs", MODE_PRIVATE)
@@ -290,12 +299,187 @@ def patch_orientation_picker():
                 .setNegativeButton("Cancel", null)
                 .show();
     }
+
+    private int getBlurStrength(String gameId) {
+        if (gameId == null) return 50;
+        int val = getSharedPreferences("siglus_orientation_prefs", MODE_PRIVATE)
+                .getInt("blur_" + gameId, 50);
+        if (val < 0) return 0;
+        if (val > 100) return 100;
+        return val;
+    }
+
+    private void setBlurStrength(String gameId, int pct) {
+        if (gameId == null) return;
+        int clamped = Math.max(0, Math.min(100, pct));
+        getSharedPreferences("siglus_orientation_prefs", MODE_PRIVATE)
+                .edit()
+                .putInt("blur_" + gameId, clamped)
+                .apply();
+    }
+
+    private String blurLabel(String gameId) {
+        int pct = getBlurStrength(gameId);
+        return pct <= 0 ? "Off" : (pct + "%");
+    }
+
+    private String describeBlurPct(int pct) {
+        if (pct <= 0) return "Off (Solid Black Bars)";
+        if (pct <= 30) return pct + "% (Light Gaussian)";
+        if (pct <= 70) return pct + "% (Medium Gaussian)";
+        return pct + "% (Strong Gaussian)";
+    }
+
+    private void chooseBackdropBlur(GameEntry e) {
+        int current = getBlurStrength(e.id);
+        android.widget.LinearLayout box = new android.widget.LinearLayout(this);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        int pad = (int) (24 * getResources().getDisplayMetrics().density);
+        box.setPadding(pad, pad, pad, pad / 2);
+
+        android.widget.TextView label = new android.widget.TextView(this);
+        label.setText(describeBlurPct(current));
+        label.setTextSize(16f);
+        label.setPadding(0, 0, 0, pad / 2);
+        box.addView(label);
+
+        android.widget.SeekBar slider = new android.widget.SeekBar(this);
+        slider.setMax(100);
+        slider.setProgress(current);
+        slider.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(android.widget.SeekBar sb, int progress, boolean fromUser) {
+                label.setText(describeBlurPct(progress));
+            }
+            @Override
+            public void onStartTrackingTouch(android.widget.SeekBar sb) {}
+            @Override
+            public void onStopTrackingTouch(android.widget.SeekBar sb) {}
+        });
+        box.addView(slider);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Backdrop Blur Strength")
+                .setView(box)
+                .setPositiveButton("Save", (dlg, which) -> {
+                    int chosen = slider.getProgress();
+                    setBlurStrength(e.id, chosen);
+                    Toast.makeText(this, "Backdrop Blur: " + describeBlurPct(chosen), Toast.LENGTH_SHORT).show();
+                })
+                .setNeutralButton("Default (50%)", (dlg, which) -> {
+                    setBlurStrength(e.id, 50);
+                    Toast.makeText(this, "Backdrop Blur: 50% (Medium Gaussian)", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private static final String[] READER_COLOR_NAMES = new String[] {
+        "Obsidian Black", "Midnight Navy", "Deep Charcoal", "Warm Sepia",
+        "Dark Plum", "Forest Slate", "Crimson Dusk", "Frosted Light"
+    };
+    private static final int[] READER_COLOR_RGB = new int[] {
+        0x000000, 0x0A1628, 0x1C1C22, 0x2B1E14,
+        0x241028, 0x0E221A, 0x2B0F16, 0xDCE0EA
+    };
+
+    private boolean isReaderEnabled(String gameId) {
+        if (gameId == null) return true;
+        return getSharedPreferences("siglus_orientation_prefs", MODE_PRIVATE)
+                .getBoolean("reader_on_" + gameId, true);
+    }
+
+    private int getReaderColor(String gameId) {
+        if (gameId == null) return 0x000000;
+        return getSharedPreferences("siglus_orientation_prefs", MODE_PRIVATE)
+                .getInt("reader_color_" + gameId, 0x000000);
+    }
+
+    private void setReaderPrefs(String gameId, boolean enabled, int rgb) {
+        if (gameId == null) return;
+        getSharedPreferences("siglus_orientation_prefs", MODE_PRIVATE)
+                .edit()
+                .putBoolean("reader_on_" + gameId, enabled)
+                .putInt("reader_color_" + gameId, rgb & 0xFFFFFF)
+                .apply();
+    }
+
+    private String readerColorName(int rgb) {
+        int c = rgb & 0xFFFFFF;
+        for (int i = 0; i < READER_COLOR_RGB.length; i++) {
+            if (READER_COLOR_RGB[i] == c) return READER_COLOR_NAMES[i];
+        }
+        return String.format("#%06X", c);
+    }
+
+    private String readerLabel(String gameId) {
+        if (!isReaderEnabled(gameId)) return "Off";
+        return "On · " + readerColorName(getReaderColor(gameId));
+    }
+
+    private void chooseReaderOverlay(GameEntry e) {
+        final boolean[] enabled = new boolean[] { isReaderEnabled(e.id) };
+        final int[] chosenRgb = new int[] { getReaderColor(e.id) & 0xFFFFFF };
+        float dp = getResources().getDisplayMetrics().density;
+        int pad = (int) (20 * dp);
+
+        android.widget.LinearLayout root = new android.widget.LinearLayout(this);
+        root.setOrientation(android.widget.LinearLayout.VERTICAL);
+        root.setPadding(pad, (int) (12 * dp), pad, (int) (8 * dp));
+
+        android.widget.Switch toggle = new android.widget.Switch(this);
+        toggle.setText("Enable Translucent Reader Overlay");
+        toggle.setChecked(enabled[0]);
+        toggle.setPadding(0, 0, 0, (int) (12 * dp));
+        toggle.setOnCheckedChangeListener((btn, isChecked) -> enabled[0] = isChecked);
+        root.addView(toggle);
+
+        android.widget.TextView hint = new android.widget.TextView(this);
+        hint.setText("Overlay Tint Color (50% translucent):");
+        hint.setPadding(0, 0, 0, (int) (8 * dp));
+        root.addView(hint);
+
+        android.widget.RadioGroup group = new android.widget.RadioGroup(this);
+        for (int i = 0; i < READER_COLOR_NAMES.length; i++) {
+            final int rgb = READER_COLOR_RGB[i];
+            android.widget.RadioButton rb = new android.widget.RadioButton(this);
+            rb.setId(android.view.View.generateViewId());
+            rb.setText("  " + READER_COLOR_NAMES[i]);
+            android.graphics.drawable.GradientDrawable swatch = new android.graphics.drawable.GradientDrawable();
+            swatch.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            swatch.setColor(0xFF000000 | rgb);
+            swatch.setStroke((int) (1.5f * dp), 0xFF888888);
+            int sz = (int) (20 * dp);
+            swatch.setBounds(0, 0, sz, sz);
+            rb.setCompoundDrawables(swatch, null, null, null);
+            rb.setPadding((int) (4 * dp), (int) (6 * dp), (int) (4 * dp), (int) (6 * dp));
+            group.addView(rb);
+            if (rgb == chosenRgb[0]) {
+                group.check(rb.getId());
+            }
+            rb.setOnClickListener(v -> chosenRgb[0] = rgb);
+        }
+
+        android.widget.ScrollView scroller = new android.widget.ScrollView(this);
+        scroller.addView(group);
+        root.addView(scroller);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Reader Overlay Settings")
+                .setView(root)
+                .setPositiveButton("Save", (dlg, which) -> {
+                    setReaderPrefs(e.id, enabled[0], chosenRgb[0]);
+                    Toast.makeText(this, "Reader Overlay: " + readerLabel(e.id), Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
 """
             idx = txt.rfind("}")
             assert idx != -1
-            txt = txt[:idx] + orient_helpers + "}\n"
+            txt = txt[:idx] + helpers + "}\n"
             launcher.write_text(txt, encoding="utf-8")
-            print("[patch] Added per-game Orientation picker to LauncherActivity.java")
+            print("[patch] Added Orientation, Backdrop Blur & Reader Overlay controls to LauncherActivity.java")
 
     orient_snippet = (
         "        super.onCreate(savedInstanceState);\n"
@@ -376,7 +560,7 @@ def patch_background_pause():
             aeng.write_text(txt, encoding="utf-8")
             print("[patch] Added BgmEngine::suspend_host/resume_host to audio/engine.rs")
 
-    # 3. SiglusHost::set_host_paused in host.rs
+    # 3. SiglusHost methods in host.rs
     host_rs = Path("siglus_rs/crates/siglus_scene_vm/src/host.rs")
     if host_rs.exists():
         txt = host_rs.read_text(encoding="utf-8")
@@ -392,17 +576,43 @@ def patch_background_pause():
         }
     }
 
+    pub fn set_backdrop_blur_strength(&mut self, strength: f32) {
+        self.renderer.borrow_mut().set_backdrop_blur_strength(strength);
+    }
+
+    pub fn set_reader_hide_native_ui(&mut self, hide: bool) {
+        crate::runtime::set_hide_native_reader_ui(hide);
+    }
+
+    pub fn reader_advance(&mut self) {
+        self.key_down(VmKey::Enter);
+        self.key_up(VmKey::Enter);
+    }
+
+    pub fn reader_select_choice(&mut self, idx: usize) {
+        if !self.vm.ctx.reader_pick_selbtn(idx) {
+            self.vm.ctx.reader_pick_mwnd_selection(idx);
+        }
+        self.script_needs_pump = true;
+    }
+
+    pub fn reader_state_json(&self) -> String {
+        self.vm.ctx.reader_state_json()
+    }
+
 """
             txt = txt.replace(anchor, addition + anchor, 1)
             host_rs.write_text(txt, encoding="utf-8")
-            print("[patch] Added SiglusHost::set_host_paused() to host.rs")
+            print("[patch] Added pause, blur, and Reader Overlay methods to host.rs")
 
-    # 4. siglus_android_set_paused FFI export in android_host.rs
+    # 4. FFI exports in android_host.rs
     ahost = Path("siglus_rs/crates/siglus_scene_vm/src/android_host.rs")
     if ahost.exists():
         txt = ahost.read_text(encoding="utf-8")
         if "siglus_android_set_paused" not in txt:
             addition = """
+static LAST_READER_STATE: std::sync::Mutex<Option<std::ffi::CString>> = std::sync::Mutex::new(None);
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_android_set_paused(handle: *mut c_void, paused: i32) {
     if handle.is_null() {
@@ -411,12 +621,64 @@ pub unsafe extern "C" fn siglus_android_set_paused(handle: *mut c_void, paused: 
     let host = unsafe { &mut *(handle as *mut SiglusHost) };
     host.set_host_paused(paused != 0);
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_android_set_backdrop_blur(handle: *mut c_void, strength: f32) {
+    if handle.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(handle as *mut SiglusHost) };
+    host.set_backdrop_blur_strength(strength);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_android_set_reader_hide_ui(handle: *mut c_void, hide: i32) {
+    if handle.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(handle as *mut SiglusHost) };
+    host.set_reader_hide_native_ui(hide != 0);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_android_reader_advance(handle: *mut c_void) {
+    if handle.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(handle as *mut SiglusHost) };
+    host.reader_advance();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_android_reader_select_choice(handle: *mut c_void, idx: i32) {
+    if handle.is_null() || idx < 0 {
+        return;
+    }
+    let host = unsafe { &mut *(handle as *mut SiglusHost) };
+    host.reader_select_choice(idx as usize);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_android_get_reader_state(handle: *mut c_void) -> *const c_char {
+    if handle.is_null() {
+        return std::ptr::null();
+    }
+    let host = unsafe { &*(handle as *const SiglusHost) };
+    let json = host.reader_state_json();
+    if let Ok(mut guard) = LAST_READER_STATE.lock() {
+        *guard = std::ffi::CString::new(json.replace('\\0', "")).ok();
+        if let Some(ref cstr) = *guard {
+            return cstr.as_ptr();
+        }
+    }
+    std::ptr::null()
+}
 """
             txt = txt + "\n" + addition
             ahost.write_text(txt, encoding="utf-8")
-            print("[patch] Exported siglus_android_set_paused() in android_host.rs")
+            print("[patch] Exported pause, blur, and Reader Overlay FFI symbols in android_host.rs")
 
-    # 5. NativeSiglus.setPaused in siglus_jni.cpp & NativeSiglus.java
+    # 5. JNI bridges in siglus_jni.cpp & NativeSiglus.java
     jni = Path("siglus_rs/platform/android/app/src/main/cpp/siglus_jni.cpp")
     if jni.exists():
         txt = jni.read_text(encoding="utf-8")
@@ -426,16 +688,75 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_chino_siglus_NativeSiglus_setPaused(JNIEnv*, jclass, jlong handle, jboolean paused) {
     if (handle == 0) return;
     load_api_or_log();
-    using set_paused_fn_t = void (*)(void*, int);
-    auto fn = reinterpret_cast<set_paused_fn_t>(load_symbol("siglus_android_set_paused"));
+    using fn_t = void (*)(void*, int);
+    auto fn = reinterpret_cast<fn_t>(load_symbol("siglus_android_set_paused"));
     if (fn) {
         fn(reinterpret_cast<void*>(handle), paused ? 1 : 0);
     }
 }
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_setBackdropBlur(JNIEnv*, jclass, jlong handle, jfloat strength) {
+    if (handle == 0) return;
+    load_api_or_log();
+    using fn_t = void (*)(void*, float);
+    auto fn = reinterpret_cast<fn_t>(load_symbol("siglus_android_set_backdrop_blur"));
+    if (fn) {
+        fn(reinterpret_cast<void*>(handle), strength);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_setReaderHideUi(JNIEnv*, jclass, jlong handle, jboolean hide) {
+    if (handle == 0) return;
+    load_api_or_log();
+    using fn_t = void (*)(void*, int);
+    auto fn = reinterpret_cast<fn_t>(load_symbol("siglus_android_set_reader_hide_ui"));
+    if (fn) {
+        fn(reinterpret_cast<void*>(handle), hide ? 1 : 0);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_readerAdvance(JNIEnv*, jclass, jlong handle) {
+    if (handle == 0) return;
+    load_api_or_log();
+    using fn_t = void (*)(void*);
+    auto fn = reinterpret_cast<fn_t>(load_symbol("siglus_android_reader_advance"));
+    if (fn) {
+        fn(reinterpret_cast<void*>(handle));
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_readerSelectChoice(JNIEnv*, jclass, jlong handle, jint index) {
+    if (handle == 0) return;
+    load_api_or_log();
+    using fn_t = void (*)(void*, int);
+    auto fn = reinterpret_cast<fn_t>(load_symbol("siglus_android_reader_select_choice"));
+    if (fn) {
+        fn(reinterpret_cast<void*>(handle), static_cast<int>(index));
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_chino_siglus_NativeSiglus_getReaderState(JNIEnv* env, jclass, jlong handle) {
+    if (handle == 0) return nullptr;
+    load_api_or_log();
+    using fn_t = const char* (*)(void*);
+    auto fn = reinterpret_cast<fn_t>(load_symbol("siglus_android_get_reader_state"));
+    if (fn) {
+        const char* s = fn(reinterpret_cast<void*>(handle));
+        if (s) {
+            return env->NewStringUTF(s);
+        }
+    }
+    return nullptr;
+}
 """
             txt = txt + "\n" + extra_jni
             jni.write_text(txt, encoding="utf-8")
-            print("[patch] Added NativeSiglus.setPaused() to siglus_jni.cpp")
+            print("[patch] Added JNI bridges for pause, blur & Reader Overlay to siglus_jni.cpp")
 
     ns = Path("siglus_rs/platform/android/app/src/main/java/com/chino/siglus/NativeSiglus.java")
     if ns.exists():
@@ -443,13 +764,21 @@ Java_com_chino_siglus_NativeSiglus_setPaused(JNIEnv*, jclass, jlong handle, jboo
         if "setPaused(" not in txt:
             txt = txt.replace(
                 "public static native void destroy(long handle);",
-                "public static native void destroy(long handle);\n    public static native void setPaused(long handle, boolean paused);",
+                (
+                    "public static native void destroy(long handle);\n"
+                    "    public static native void setPaused(long handle, boolean paused);\n"
+                    "    public static native void setBackdropBlur(long handle, float strength);\n"
+                    "    public static native void setReaderHideUi(long handle, boolean hide);\n"
+                    "    public static native void readerAdvance(long handle);\n"
+                    "    public static native void readerSelectChoice(long handle, int index);\n"
+                    "    public static native String getReaderState(long handle);"
+                ),
                 1,
             )
             ns.write_text(txt, encoding="utf-8")
-            print("[patch] Declared NativeSiglus.setPaused() in NativeSiglus.java")
+            print("[patch] Declared NativeSiglus pause, blur & Reader Overlay methods")
 
-    # 6. Pause/resume hooks in SiglusGameActivity.java
+    # 6. Pause/resume, initial blur, and full Reader Overlay UI in SiglusGameActivity.java
     act = Path("siglus_rs/platform/android/app/src/main/java/com/chino/siglus/SiglusGameActivity.java")
     if act.exists():
         txt = act.read_text(encoding="utf-8")
@@ -499,8 +828,588 @@ Java_com_chino_siglus_NativeSiglus_setPaused(JNIEnv*, jclass, jlong handle, jboo
             )
             assert old_lifecycle in txt, "Expected onResume/onPause snippet not found in SiglusGameActivity.java"
             txt = txt.replace(old_lifecycle, new_lifecycle, 1)
-            act.write_text(txt, encoding="utf-8")
-            print("[patch] Hooked audio/VM pause & resume into SiglusGameActivity lifecycle")
+
+        if "NativeSiglus.setBackdropBlur" not in txt:
+            old_cb = "        NativeSiglus.setNativeMessageboxCallback(handle);"
+            new_cb = (
+                "        NativeSiglus.setNativeMessageboxCallback(handle);\n"
+                '        int blurPct = getIntent() != null ? getIntent().getIntExtra("backdrop_blur_strength", 50) : 50;\n'
+                "        NativeSiglus.setBackdropBlur(handle, blurPct / 100.0f);\n"
+                "        NativeSiglus.setReaderHideUi(handle, readerOverlayEnabled && !readerTempHidden);"
+            )
+            assert old_cb in txt, "Expected setNativeMessageboxCallback anchor not found in SiglusGameActivity.java"
+            txt = txt.replace(old_cb, new_cb, 1)
+
+        if "setupReaderOverlay()" not in txt:
+            old_back = "        installBackKeyHandling();"
+            new_back = (
+                "        installBackKeyHandling();\n"
+                "        setupReaderOverlay();"
+            )
+            assert old_back in txt, "installBackKeyHandling anchor not found in SiglusGameActivity.java"
+            txt = txt.replace(old_back, new_back, 1)
+
+            old_doframe = "        Choreographer.getInstance().postFrameCallback(this);"
+            new_doframe = (
+                "        pollReaderOverlay(false);\n"
+                "        Choreographer.getInstance().postFrameCallback(this);"
+            )
+            assert old_doframe in txt, "doFrame postFrameCallback anchor not found in SiglusGameActivity.java"
+            # Replace only the occurrence inside doFrame (the last occurrence in the file)
+            idx_df = txt.rfind(old_doframe)
+            txt = txt[:idx_df] + new_doframe + txt[idx_df + len(old_doframe):]
+
+            reader_ui_code = """
+    // ---- Mobile Reader Overlay (V16) ----
+    private boolean readerOverlayEnabled = true;
+    private boolean readerTempHidden = false;
+    private int readerOverlayRgb = 0x000000;
+    private android.widget.LinearLayout readerLayer;
+    private android.widget.ScrollView readerScroll;
+    private android.widget.LinearLayout readerMessagesBox;
+    private android.widget.LinearLayout readerChoicesBox;
+    private android.widget.TextView readerAdvanceBtn;
+    private android.widget.TextView readerTogglePill;
+    private String lastReaderJson = "";
+    private int readerPollCounter = 0;
+
+    private boolean isReaderTintLight() {
+        int r = (readerOverlayRgb >> 16) & 0xFF;
+        int g = (readerOverlayRgb >> 8) & 0xFF;
+        int b = readerOverlayRgb & 0xFF;
+        return (r * 299 + g * 587 + b * 114) > 145000;
+    }
+
+    private android.graphics.drawable.GradientDrawable makeRoundedBox(int fillColor, int strokeColor, float radiusDp, float strokeDp) {
+        float dp = getResources().getDisplayMetrics().density;
+        android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+        gd.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+        gd.setCornerRadius(radiusDp * dp);
+        gd.setColor(fillColor);
+        gd.setStroke((int) Math.max(1f, strokeDp * dp), strokeColor);
+        return gd;
+    }
+
+    private void setupReaderOverlay() {
+        readerOverlayEnabled = getIntent() == null || getIntent().getBooleanExtra("reader_overlay_enabled", true);
+        readerOverlayRgb = getIntent() != null ? (getIntent().getIntExtra("reader_overlay_color", 0x000000) & 0xFFFFFF) : 0x000000;
+        if (!readerOverlayEnabled) {
+            return;
+        }
+        android.view.ViewGroup contentRoot = findViewById(android.R.id.content);
+        if (contentRoot == null) return;
+
+        float dp = getResources().getDisplayMetrics().density;
+        boolean light = isReaderTintLight();
+        int primaryText = light ? 0xFF14161C : 0xFFF5F7FA;
+        int borderColor = light ? 0xAA2A3040 : 0xAAFFFFFF;
+        int btnFill = light ? 0xB8FFFFFF : 0x88141822;
+
+        // 50% translucent full-screen tinted layer (alpha = 128 = 0x80)
+        readerLayer = new android.widget.LinearLayout(this);
+        readerLayer.setOrientation(android.widget.LinearLayout.VERTICAL);
+        readerLayer.setBackgroundColor(0x80000000 | readerOverlayRgb);
+        readerLayer.setPadding((int) (14 * dp), (int) (46 * dp), (int) (14 * dp), (int) (24 * dp));
+        readerLayer.setVisibility(View.GONE);
+        readerLayer.setClickable(true);
+
+        // Scrollable stack of previous + current text cards
+        readerScroll = new android.widget.ScrollView(this);
+        readerScroll.setVerticalScrollBarEnabled(false);
+        readerScroll.setFillViewport(true);
+        android.widget.LinearLayout.LayoutParams scrollLp = new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f);
+        scrollLp.bottomMargin = (int) (12 * dp);
+        readerScroll.setLayoutParams(scrollLp);
+
+        readerMessagesBox = new android.widget.LinearLayout(this);
+        readerMessagesBox.setOrientation(android.widget.LinearLayout.VERTICAL);
+        readerMessagesBox.setGravity(android.view.Gravity.BOTTOM);
+        readerMessagesBox.setPadding(0, (int) (8 * dp), 0, (int) (4 * dp));
+        readerScroll.addView(readerMessagesBox, new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+        readerLayer.addView(readerScroll);
+
+        // Choice buttons container (visible only when choices exist)
+        readerChoicesBox = new android.widget.LinearLayout(this);
+        readerChoicesBox.setOrientation(android.widget.LinearLayout.VERTICAL);
+        readerChoicesBox.setVisibility(View.GONE);
+        readerLayer.addView(readerChoicesBox, new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Dedicated bottom "Advance text" button
+        readerAdvanceBtn = new android.widget.TextView(this);
+        readerAdvanceBtn.setText("Advance text   \u21B5");
+        readerAdvanceBtn.setTextColor(primaryText);
+        readerAdvanceBtn.setTextSize(17f);
+        readerAdvanceBtn.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        readerAdvanceBtn.setGravity(android.view.Gravity.CENTER);
+        readerAdvanceBtn.setBackground(makeRoundedBox(btnFill, borderColor, 14f, 1.4f));
+        readerAdvanceBtn.setPadding((int) (16 * dp), (int) (14 * dp), (int) (16 * dp), (int) (14 * dp));
+        readerAdvanceBtn.setOnClickListener(v -> {
+            if (handle != 0) {
+                NativeSiglus.readerAdvance(handle);
+                pollReaderOverlay(true);
+            }
+        });
+        readerLayer.addView(readerAdvanceBtn, new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        contentRoot.addView(readerLayer, new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Subtle top-right toggle pill so the player can temporarily access Save/Load/Config
+        readerTogglePill = new android.widget.TextView(this);
+        readerTogglePill.setText("Original UI");
+        readerTogglePill.setTextColor(0xE0FFFFFF);
+        readerTogglePill.setTextSize(12f);
+        readerTogglePill.setBackground(makeRoundedBox(0x66000000, 0x66FFFFFF, 14f, 1f));
+        readerTogglePill.setPadding((int) (12 * dp), (int) (6 * dp), (int) (12 * dp), (int) (6 * dp));
+        readerTogglePill.setVisibility(View.GONE);
+        readerTogglePill.setOnClickListener(v -> {
+            readerTempHidden = !readerTempHidden;
+            readerTogglePill.setText(readerTempHidden ? "Reader UI" : "Original UI");
+            if (handle != 0) {
+                NativeSiglus.setReaderHideUi(handle, readerOverlayEnabled && !readerTempHidden);
+            }
+            if (readerTempHidden && readerLayer != null) {
+                readerLayer.setVisibility(View.GONE);
+            } else {
+                lastReaderJson = "";
+                pollReaderOverlay(true);
+            }
+        });
+        android.widget.FrameLayout.LayoutParams pillLp = new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP | android.view.Gravity.END);
+        pillLp.topMargin = (int) (12 * dp);
+        pillLp.rightMargin = (int) (12 * dp);
+        contentRoot.addView(readerTogglePill, pillLp);
+    }
+
+    private void pollReaderOverlay(boolean force) {
+        if (!readerOverlayEnabled || readerLayer == null || handle == 0) {
+            return;
+        }
+        readerPollCounter++;
+        if (!force && (readerPollCounter % 3) != 0) {
+            return;
+        }
+        String json = NativeSiglus.getReaderState(handle);
+        if (json == null || json.isEmpty()) {
+            return;
+        }
+        if (!force && json.equals(lastReaderJson)) {
+            return;
+        }
+        lastReaderJson = json;
+        try {
+            JSONObject obj = new JSONObject(json);
+            boolean active = obj.optBoolean("active", false);
+            if (!active) {
+                readerLayer.setVisibility(View.GONE);
+                if (readerTogglePill != null) readerTogglePill.setVisibility(View.GONE);
+                return;
+            }
+            if (readerTogglePill != null) {
+                readerTogglePill.setVisibility(View.VISIBLE);
+            }
+            if (readerTempHidden) {
+                readerLayer.setVisibility(View.GONE);
+                return;
+            }
+            readerLayer.setVisibility(View.VISIBLE);
+
+            float dp = getResources().getDisplayMetrics().density;
+            boolean light = isReaderTintLight();
+            int curTextColor = light ? 0xFF101318 : 0xFFFFFFFF;
+            int prevTextColor = light ? 0xC81C222E : 0xC8E8ECF4;
+            int speakerColor = light ? 0xFF1A4B8C : 0xFF9AD0FF;
+            int curFill = light ? 0xB0FFFFFF : 0x7A10141E;
+            int prevFill = light ? 0x66FFFFFF : 0x4510141E;
+            int curStroke = light ? 0xAA222836 : 0xB8FFFFFF;
+            int prevStroke = light ? 0x55222836 : 0x55FFFFFF;
+
+            org.json.JSONArray entries = obj.optJSONArray("entries");
+            readerMessagesBox.removeAllViews();
+            if (entries != null) {
+                int count = entries.length();
+                for (int i = 0; i < count; i++) {
+                    JSONObject item = entries.optJSONObject(i);
+                    if (item == null) continue;
+                    String speaker = item.optString("speaker", "").trim();
+                    String text = item.optString("text", "").trim();
+                    if (text.isEmpty() && speaker.isEmpty()) continue;
+                    boolean isCurrent = (i == count - 1);
+
+                    android.widget.LinearLayout card = new android.widget.LinearLayout(this);
+                    card.setOrientation(android.widget.LinearLayout.VERTICAL);
+                    card.setBackground(makeRoundedBox(
+                            isCurrent ? curFill : prevFill,
+                            isCurrent ? curStroke : prevStroke,
+                            18f,
+                            isCurrent ? 1.4f : 1.0f));
+                    int ph = (int) (16 * dp);
+                    int pv = (int) (12 * dp);
+                    card.setPadding(ph, pv, ph, pv);
+
+                    if (!speaker.isEmpty()) {
+                        android.widget.TextView spTv = new android.widget.TextView(this);
+                        spTv.setText(speaker);
+                        spTv.setTextColor(speakerColor);
+                        spTv.setTextSize(13.5f);
+                        spTv.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                        spTv.setPadding(0, 0, 0, (int) (4 * dp));
+                        card.addView(spTv);
+                    }
+
+                    android.widget.TextView bodyTv = new android.widget.TextView(this);
+                    bodyTv.setText(text);
+                    bodyTv.setTextColor(isCurrent ? curTextColor : prevTextColor);
+                    bodyTv.setTextSize(isCurrent ? 17f : 15.5f);
+                    bodyTv.setLineSpacing(0f, 1.22f);
+                    card.addView(bodyTv);
+
+                    android.widget.LinearLayout.LayoutParams cardLp = new android.widget.LinearLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+                    cardLp.topMargin = (int) (10 * dp);
+                    readerMessagesBox.addView(card, cardLp);
+                }
+            }
+
+            org.json.JSONArray choices = obj.optJSONArray("choices");
+            readerChoicesBox.removeAllViews();
+            if (choices != null && choices.length() > 0) {
+                readerAdvanceBtn.setVisibility(View.GONE);
+                readerChoicesBox.setVisibility(View.VISIBLE);
+                int choiceFill = light ? 0xCCFFFFFF : 0x991A2234;
+                for (int i = 0; i < choices.length(); i++) {
+                    JSONObject ch = choices.optJSONObject(i);
+                    if (ch == null) continue;
+                    final int chIdx = ch.optInt("index", i);
+                    String chText = ch.optString("text", "");
+                    android.widget.TextView btn = new android.widget.TextView(this);
+                    btn.setText(chText);
+                    btn.setTextColor(curTextColor);
+                    btn.setTextSize(16.5f);
+                    btn.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                    btn.setGravity(android.view.Gravity.CENTER);
+                    btn.setBackground(makeRoundedBox(choiceFill, curStroke, 14f, 1.4f));
+                    btn.setPadding((int) (16 * dp), (int) (13 * dp), (int) (16 * dp), (int) (13 * dp));
+                    btn.setOnClickListener(v -> {
+                        if (handle != 0) {
+                            NativeSiglus.readerSelectChoice(handle, chIdx);
+                            lastReaderJson = "";
+                            pollReaderOverlay(true);
+                        }
+                    });
+                    android.widget.LinearLayout.LayoutParams chLp = new android.widget.LinearLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+                    chLp.topMargin = (int) (8 * dp);
+                    readerChoicesBox.addView(btn, chLp);
+                }
+            } else {
+                readerChoicesBox.setVisibility(View.GONE);
+                readerAdvanceBtn.setVisibility(View.VISIBLE);
+            }
+
+            readerScroll.post(() -> readerScroll.fullScroll(View.FOCUS_DOWN));
+        } catch (Throwable ignored) {}
+    }
+"""
+            idx = txt.rfind("}")
+            assert idx != -1
+            txt = txt[:idx] + reader_ui_code + "}\n"
+
+        act.write_text(txt, encoding="utf-8")
+        print("[patch] Hooked pause, blur & Mobile Reader Overlay into SiglusGameActivity.java")
+
+
+def patch_reader_overlay_rust():
+    # 1. Hide original PC text bar in runtime/ui.rs
+    ui_rs = Path("siglus_rs/crates/siglus_scene_vm/src/runtime/ui.rs")
+    if ui_rs.exists():
+        txt = ui_rs.read_text(encoding="utf-8")
+        if "hide_native_reader_ui()" not in txt:
+            old_hide = (
+                "        let mwnd_hidden =\n"
+                "            script.mwnd_disp_off_flag || syscom.hide_mwnd.onoff || syscom.msg_back_open;"
+            )
+            new_hide = (
+                "        let mwnd_hidden = script.mwnd_disp_off_flag\n"
+                "            || syscom.hide_mwnd.onoff\n"
+                "            || syscom.msg_back_open\n"
+                "            || crate::runtime::hide_native_reader_ui();"
+            )
+            assert old_hide in txt, "mwnd_hidden anchor not found in ui.rs"
+            txt = txt.replace(old_hide, new_hide, 1)
+            ui_rs.write_text(txt, encoding="utf-8")
+            print("[patch] Added Reader Overlay mwnd suppression in runtime/ui.rs")
+
+    # 2. Hide embedded mwnd buttons & btnselitem buttons + add reader state/choice helpers in runtime/mod.rs
+    rt_mod = Path("siglus_rs/crates/siglus_scene_vm/src/runtime/mod.rs")
+    if rt_mod.exists():
+        txt = rt_mod.read_text(encoding="utf-8")
+        if "HIDE_NATIVE_READER_UI" not in txt:
+            # 2a. Suppress append_mwnd_embedded_groups
+            old_mwnd_emb = (
+                "    if ctx.globals.script.mwnd_disp_off_flag\n"
+                "        || ctx.globals.syscom.hide_mwnd.onoff\n"
+                "        || ctx.globals.syscom.msg_back_open\n"
+                "    {"
+            )
+            new_mwnd_emb = (
+                "    if ctx.globals.script.mwnd_disp_off_flag\n"
+                "        || ctx.globals.syscom.hide_mwnd.onoff\n"
+                "        || ctx.globals.syscom.msg_back_open\n"
+                "        || hide_native_reader_ui()\n"
+                "    {"
+            )
+            assert old_mwnd_emb in txt, "append_mwnd_embedded_groups guard not found in runtime/mod.rs"
+            txt = txt.replace(old_mwnd_emb, new_mwnd_emb, 1)
+
+            # 2b. Suppress append_btnselitem_groups when reader overlay hides native UI
+            old_btnsel = (
+                "            if let Some(items) = st.btnselitem_lists.get(&stage_idx) {\n"
+                "                append_btnselitem_groups(\n"
+                "                    ctx,\n"
+                "                    form_id,\n"
+                "                    worlds,\n"
+                "                    stage_idx,\n"
+                "                    items,\n"
+                "                    &mut render_nodes,\n"
+                "                    object_keys,\n"
+                "                    &mut debug,\n"
+                "                );\n"
+                "            }"
+            )
+            new_btnsel = (
+                "            if !hide_native_reader_ui() {\n"
+                "                if let Some(items) = st.btnselitem_lists.get(&stage_idx) {\n"
+                "                    append_btnselitem_groups(\n"
+                "                        ctx,\n"
+                "                        form_id,\n"
+                "                        worlds,\n"
+                "                        stage_idx,\n"
+                "                        items,\n"
+                "                        &mut render_nodes,\n"
+                "                        object_keys,\n"
+                "                        &mut debug,\n"
+                "                    );\n"
+                "                }\n"
+                "            }"
+            )
+            assert old_btnsel in txt, "append_btnselitem_groups call not found in runtime/mod.rs"
+            txt = txt.replace(old_btnsel, new_btnsel, 1)
+
+            # 2c. Add reader helper methods inside impl CommandContext right before handle_selbtn_key
+            anchor_sel = "    fn handle_selbtn_key(&mut self, k: input::VmKey) -> bool {"
+            assert anchor_sel in txt, "handle_selbtn_key anchor not found in runtime/mod.rs"
+            reader_ctx_methods = r"""    pub fn reader_pick_selbtn(&mut self, idx: usize) -> bool {
+        if !self.globals.selbtn.started || !self.selbtn_accepts_input() {
+            return false;
+        }
+        if self
+            .globals
+            .selbtn
+            .choices
+            .get(idx)
+            .is_some_and(Self::selbtn_choice_selectable)
+        {
+            self.globals.selbtn.cursor = idx;
+            self.sync_selbtn_item_selection();
+            self.finish_selbtn(idx as i64);
+            return true;
+        }
+        false
+    }
+
+    pub fn reader_pick_mwnd_selection(&mut self, idx: usize) -> bool {
+        let Some((form_id, stage_idx, mwnd_idx)) = self.globals.focused_stage_mwnd else {
+            return false;
+        };
+        let mut ok = false;
+        if let Some(st) = self.globals.stage_forms.get_mut(&form_id) {
+            if let Some(list) = st.mwnd_lists.get_mut(&stage_idx) {
+                if let Some(m) = list.get_mut(mwnd_idx) {
+                    if let Some(sel) = m.selection.as_mut() {
+                        if idx < sel.choices.len() {
+                            sel.cursor = idx;
+                            ok = true;
+                        }
+                    }
+                }
+            }
+        }
+        if ok {
+            self.handle_mwnd_selection_key(input::VmKey::Enter);
+        }
+        ok
+    }
+
+    pub fn reader_state_json(&self) -> String {
+        let mut choices: Vec<(usize, String)> = Vec::new();
+        if self.globals.selbtn.started && !self.globals.selbtn.choices.is_empty() {
+            for (i, c) in self.globals.selbtn.choices.iter().enumerate() {
+                if Self::selbtn_choice_selectable(c) {
+                    choices.push((i, c.text.clone()));
+                }
+            }
+        } else if let Some((form_id, stage_idx, mwnd_idx)) = self.globals.focused_stage_mwnd {
+            if let Some(st) = self.globals.stage_forms.get(&form_id) {
+                if let Some(m) = st.mwnd_lists.get(&stage_idx).and_then(|l| l.get(mwnd_idx)) {
+                    if let Some(sel) = m.selection.as_ref() {
+                        for (i, c) in sel.choices.iter().enumerate() {
+                            choices.push((i, c.text.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut mwnd_open = false;
+        let mut cur_name = String::new();
+        let mut cur_text = String::new();
+        let hidden_by_game =
+            self.globals.script.mwnd_disp_off_flag || self.globals.syscom.msg_back_open;
+
+        if !hidden_by_game {
+            // Prefer current active mwnd, fallback to any open mwnd
+            'outer: for st in self.globals.stage_forms.values() {
+                if let Some(no) = self.globals.current_mwnd_no {
+                    if let Some(m) = st
+                        .mwnd_lists
+                        .get(&self.globals.current_mwnd_stage_idx)
+                        .and_then(|l| l.get(no))
+                    {
+                        if m.open {
+                            mwnd_open = true;
+                            cur_name = m.name_text.clone();
+                            cur_text = m.msg_text.clone();
+                            break 'outer;
+                        }
+                    }
+                }
+                for list in st.mwnd_lists.values() {
+                    for m in list {
+                        if m.open && (!m.msg_text.is_empty() || !m.name_text.is_empty()) {
+                            mwnd_open = true;
+                            cur_name = m.name_text.clone();
+                            cur_text = m.msg_text.clone();
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for bk in self.globals.msgbk_forms.values() {
+            let cap = bk.history.len();
+            if cap == 0 || bk.history_cnt == 0 {
+                continue;
+            }
+            let total = bk.history_cnt.min(cap);
+            let skip = total.saturating_sub(18);
+            for i in skip..total {
+                let idx = (bk.history_start_pos + i) % cap;
+                let e = &bk.history[idx];
+                if e.pct_flag {
+                    continue;
+                }
+                let t = e.msg_str.trim();
+                let sp = e.disp_name.trim();
+                if !t.is_empty() {
+                    entries.push((sp.to_string(), t.to_string()));
+                }
+            }
+            if !entries.is_empty() {
+                break;
+            }
+        }
+
+        let cur_t = cur_text.trim();
+        let cur_s = cur_name.trim();
+        if !cur_t.is_empty() {
+            let dup = entries
+                .last()
+                .map(|(_, last_t)| last_t == cur_t)
+                .unwrap_or(false);
+            if !dup {
+                entries.push((cur_s.to_string(), cur_t.to_string()));
+            }
+        }
+
+        let active = (mwnd_open && !entries.is_empty()) || !choices.is_empty();
+        let mut out = String::with_capacity(512);
+        out.push_str("{\"active\":");
+        out.push_str(if active { "true" } else { "false" });
+        out.push_str(",\"entries\":[");
+        for (i, (sp, tx)) in entries.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"speaker\":\"");
+            reader_json_escape(&mut out, sp);
+            out.push_str("\",\"text\":\"");
+            reader_json_escape(&mut out, tx);
+            out.push_str("\"}");
+        }
+        out.push_str("],\"choices\":[");
+        for (i, (idx, tx)) in choices.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"index\":");
+            out.push_str(&idx.to_string());
+            out.push_str(",\"text\":\"");
+            reader_json_escape(&mut out, tx);
+            out.push_str("\"}");
+        }
+        out.push_str("]}");
+        out
+    }
+
+"""
+            txt = txt.replace(anchor_sel, reader_ctx_methods + anchor_sel, 1)
+
+            # 2d. Append module-level atomic flag and JSON escape helper
+            module_helpers = """
+static HIDE_NATIVE_READER_UI: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_hide_native_reader_ui(hide: bool) {
+    HIDE_NATIVE_READER_UI.store(hide, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn hide_native_reader_ui() -> bool {
+    HIDE_NATIVE_READER_UI.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn reader_json_escape(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\\\\""),
+            '\\\\' => out.push_str("\\\\\\\\"),
+            '\\n' => out.push_str("\\\\n"),
+            '\\r' => out.push_str("\\\\r"),
+            '\\t' => out.push_str("\\\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+}
+"""
+            txt = txt + "\n" + module_helpers
+            rt_mod.write_text(txt, encoding="utf-8")
+            print("[patch] Added Reader Overlay state, choice picking, and native UI suppression to runtime/mod.rs")
 
 
 def patch_blurred_backdrop():
@@ -517,6 +1426,7 @@ def patch_blurred_backdrop():
     new_struct_end = (
         "    emote_compositor: emote::EmoteCompositor,\n"
         "    backdrop_blur: Option<BackdropBlur>,\n"
+        "    backdrop_blur_strength: f32,\n"
         "    last_bg_image_key: Option<ImageKey>,\n"
         "}"
     )
@@ -528,6 +1438,7 @@ def patch_blurred_backdrop():
     new_init_end = (
         "            emote_compositor,\n"
         "            backdrop_blur: None,\n"
+        "            backdrop_blur_strength: 0.50,\n"
         "            last_bg_image_key: None,\n"
         "        })"
     )
@@ -649,30 +1560,34 @@ def patch_blurred_backdrop():
     assert old_copy_load in txt, "siglus-copy-pass LoadOp not found"
     txt = txt.replace(old_copy_load, new_copy_load, 1)
 
-    # 6. Append BackdropBlur implementation & Renderer helper methods
+    # 6. Append true multi-pass separable Gaussian BackdropBlur & Renderer helper methods
     backdrop_impl = r"""
+const BACKDROP_BLUR_W: u32 = 320;
+const BACKDROP_BLUR_H: u32 = 180;
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct BackdropBlurUniform {
+struct GaussPassUniform {
+    dir_and_sigma: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BackdropPresentUniform {
     uv_scale: [f32; 2],
     uv_offset: [f32; 2],
     viewport_uv: [f32; 4],
-    blur_radius: [f32; 2],
-    dim_and_pad: [f32; 2],
+    dim_and_pad: [f32; 4],
 }
 
-const BACKDROP_BLUR_WGSL: &str = r#"
-struct BackdropUniform {
-    uv_scale: vec2<f32>,
-    uv_offset: vec2<f32>,
-    viewport_uv: vec4<f32>,
-    blur_radius: vec2<f32>,
-    dim_and_pad: vec2<f32>,
+const GAUSS_PASS_WGSL: &str = r#"
+struct GaussUniform {
+    dir_and_sigma: vec4<f32>,
 };
 
-@group(0) @binding(0) var bg_tex: texture_2d<f32>;
-@group(0) @binding(1) var bg_samp: sampler;
-@group(0) @binding(2) var<uniform> u: BackdropUniform;
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+@group(0) @binding(2) var<uniform> u: GaussUniform;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -693,9 +1608,53 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     return out;
 }
 
-fn sample_clamped(uv: vec2<f32>) -> vec3<f32> {
-    let c = clamp(uv, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));
-    return textureSampleLevel(bg_tex, bg_samp, c, 0.0).rgb;
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let dir = u.dir_and_sigma.xy;
+    let sigma = max(u.dir_and_sigma.z, 0.25);
+    let inv_2s2 = 0.5 / (sigma * sigma);
+    var acc = vec3<f32>(0.0, 0.0, 0.0);
+    var wsum = 0.0;
+    for (var i: i32 = -6; i <= 6; i = i + 1) {
+        let fi = f32(i);
+        let w = exp(-(fi * fi) * inv_2s2);
+        let c = clamp(in.uv + dir * fi, vec2<f32>(0.001, 0.001), vec2<f32>(0.999, 0.999));
+        acc = acc + textureSampleLevel(src_tex, src_samp, c, 0.0).rgb * w;
+        wsum = wsum + w;
+    }
+    return vec4<f32>(acc / wsum, 1.0);
+}
+"#;
+
+const BACKDROP_PRESENT_WGSL: &str = r#"
+struct PresentUniform {
+    uv_scale: vec2<f32>,
+    uv_offset: vec2<f32>,
+    viewport_uv: vec4<f32>,
+    dim_and_pad: vec4<f32>,
+};
+
+@group(0) @binding(0) var bg_tex: texture_2d<f32>;
+@group(0) @binding(1) var bg_samp: sampler;
+@group(0) @binding(2) var<uniform> u: PresentUniform;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 3.0,  1.0)
+    );
+    let p = positions[idx];
+    var out: VsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+    return out;
 }
 
 @fragment
@@ -704,50 +1663,63 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         in.uv.y >= u.viewport_uv.y && in.uv.y <= u.viewport_uv.w) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-
-    let base_uv = in.uv * u.uv_scale + u.uv_offset;
-    let r = u.blur_radius;
-    let d = 0.70710678;
-
-    var col = sample_clamped(base_uv) * 0.16;
-
-    // Inner ring (8 taps)
-    let r1 = r * 0.48;
-    col += sample_clamped(base_uv + vec2<f32>( r1.x, 0.0)) * 0.065;
-    col += sample_clamped(base_uv + vec2<f32>(-r1.x, 0.0)) * 0.065;
-    col += sample_clamped(base_uv + vec2<f32>( 0.0,  r1.y)) * 0.065;
-    col += sample_clamped(base_uv + vec2<f32>( 0.0, -r1.y)) * 0.065;
-    col += sample_clamped(base_uv + vec2<f32>( r1.x * d,  r1.y * d)) * 0.065;
-    col += sample_clamped(base_uv + vec2<f32>(-r1.x * d,  r1.y * d)) * 0.065;
-    col += sample_clamped(base_uv + vec2<f32>( r1.x * d, -r1.y * d)) * 0.065;
-    col += sample_clamped(base_uv + vec2<f32>(-r1.x * d, -r1.y * d)) * 0.065;
-
-    // Outer ring (8 taps)
-    col += sample_clamped(base_uv + vec2<f32>( r.x, 0.0)) * 0.04;
-    col += sample_clamped(base_uv + vec2<f32>(-r.x, 0.0)) * 0.04;
-    col += sample_clamped(base_uv + vec2<f32>( 0.0,  r.y)) * 0.04;
-    col += sample_clamped(base_uv + vec2<f32>( 0.0, -r.y)) * 0.04;
-    col += sample_clamped(base_uv + vec2<f32>( r.x * d,  r.y * d)) * 0.04;
-    col += sample_clamped(base_uv + vec2<f32>(-r.x * d,  r.y * d)) * 0.04;
-    col += sample_clamped(base_uv + vec2<f32>( r.x * d, -r.y * d)) * 0.04;
-    col += sample_clamped(base_uv + vec2<f32>(-r.x * d, -r.y * d)) * 0.04;
-
+    let base_uv = clamp(in.uv * u.uv_scale + u.uv_offset, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));
+    let col = textureSampleLevel(bg_tex, bg_samp, base_uv, 0.0).rgb;
     return vec4<f32>(col * u.dim_and_pad.x, 1.0);
 }
 "#;
 
 #[derive(Debug)]
 struct BackdropBlur {
-    bind_group_layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
-    uniform_buf: wgpu::Buffer,
+    _ping_tex: wgpu::Texture,
+    ping_view: wgpu::TextureView,
+    _pong_tex: wgpu::Texture,
+    pong_view: wgpu::TextureView,
+    linear_sampler: wgpu::Sampler,
+    blur_bgl: wgpu::BindGroupLayout,
+    blur_pipeline: wgpu::RenderPipeline,
+    h_uniform_buf: wgpu::Buffer,
+    v_uniform_buf: wgpu::Buffer,
+    present_bgl: wgpu::BindGroupLayout,
+    present_pipeline: wgpu::RenderPipeline,
+    present_uniform_buf: wgpu::Buffer,
     format: wgpu::TextureFormat,
 }
 
 impl BackdropBlur {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("siglus-backdrop-blur-bgl"),
+        let rt_desc = |label: &'static str| wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: BACKDROP_BLUR_W,
+                height: BACKDROP_BLUR_H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        };
+        let ping_tex = device.create_texture(&rt_desc("siglus-backdrop-ping"));
+        let ping_view = ping_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let pong_tex = device.create_texture(&rt_desc("siglus-backdrop-pong"));
+        let pong_view = pong_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("siglus-backdrop-linear-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("siglus-gauss-bgl"),
             entries: &[
                 texture_layout_entry(0),
                 sampler_layout_entry(1),
@@ -758,34 +1730,109 @@ impl BackdropBlur {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: NonZeroU64::new(
-                            std::mem::size_of::<BackdropBlurUniform>() as u64,
+                            std::mem::size_of::<GaussPassUniform>() as u64,
                         ),
                     },
                     count: None,
                 },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("siglus-backdrop-blur-shader"),
-            source: wgpu::ShaderSource::Wgsl(BACKDROP_BLUR_WGSL.into()),
+        let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("siglus-gauss-shader"),
+            source: wgpu::ShaderSource::Wgsl(GAUSS_PASS_WGSL.into()),
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("siglus-backdrop-blur-pl"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+        let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("siglus-gauss-pl"),
+            bind_group_layouts: &[Some(&blur_bgl)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let blur_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             cache: None,
-            label: Some("siglus-backdrop-blur-pipeline"),
-            layout: Some(&pipeline_layout),
+            label: Some("siglus-gauss-pipeline"),
+            layout: Some(&blur_pl),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &blur_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &blur_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+        });
+
+        let h_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("siglus-gauss-h-ubuf"),
+            size: std::mem::size_of::<GaussPassUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let v_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("siglus-gauss-v-ubuf"),
+            size: std::mem::size_of::<GaussPassUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("siglus-backdrop-present-bgl"),
+            entries: &[
+                texture_layout_entry(0),
+                sampler_layout_entry(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<BackdropPresentUniform>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let present_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("siglus-backdrop-present-shader"),
+            source: wgpu::ShaderSource::Wgsl(BACKDROP_PRESENT_WGSL.into()),
+        });
+        let present_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("siglus-backdrop-present-pl"),
+            bind_group_layouts: &[Some(&present_bgl)],
+            immediate_size: 0,
+        });
+        let present_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            cache: None,
+            label: Some("siglus-backdrop-present-pipeline"),
+            layout: Some(&present_pl),
+            vertex: wgpu::VertexState {
+                module: &present_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &present_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -807,22 +1854,83 @@ impl BackdropBlur {
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
         });
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("siglus-backdrop-blur-ubuf"),
-            size: std::mem::size_of::<BackdropBlurUniform>() as u64,
+        let present_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("siglus-backdrop-present-ubuf"),
+            size: std::mem::size_of::<BackdropPresentUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+
         Self {
-            bind_group_layout,
-            pipeline,
-            uniform_buf,
+            _ping_tex: ping_tex,
+            ping_view,
+            _pong_tex: pong_tex,
+            pong_view,
+            linear_sampler,
+            blur_bgl,
+            blur_pipeline,
+            h_uniform_buf,
+            v_uniform_buf,
+            present_bgl,
+            present_pipeline,
+            present_uniform_buf,
             format,
         }
+    }
+
+    fn run_gauss_pass(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        dst_view: &wgpu::TextureView,
+        uniform_buf: &wgpu::Buffer,
+    ) {
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("siglus-gauss-bg"),
+            layout: &self.blur_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            multiview_mask: None,
+            label: Some("siglus-gauss-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: dst_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        rp.set_pipeline(&self.blur_pipeline);
+        rp.set_bind_group(0, &bg, &[]);
+        rp.draw(0..3, 0..1);
     }
 }
 
 impl Renderer {
+    pub fn set_backdrop_blur_strength(&mut self, strength: f32) {
+        self.backdrop_blur_strength = strength.clamp(0.0, 1.0);
+    }
+
     fn update_last_bg_image_key(&mut self) {
         let min_w = ((self.logical_width * 0.70) as u32).max(320);
         let min_h = ((self.logical_height * 0.70) as u32).max(240);
@@ -845,6 +1953,9 @@ impl Renderer {
         color_view: &wgpu::TextureView,
         fallback_target: Option<BackdropTarget>,
     ) -> bool {
+        if self.backdrop_blur_strength <= 0.005 {
+            return false;
+        }
         let sw = self.config.width.max(1);
         let sh = self.config.height.max(1);
         let vp = self.surface_viewport;
@@ -861,23 +1972,41 @@ impl Renderer {
             self.backdrop_blur = Some(BackdropBlur::new(&self.device, self.config.format));
         }
 
-        let (src_view, src_sampler, tw, th) = if let Some(key) = self.last_bg_image_key {
+        let (src_view, tw, th) = if let Some(key) = self.last_bg_image_key {
             if let Some(tex) = self.textures.get(&key) {
-                (&tex.view, &tex.sampler, tex.width.max(1), tex.height.max(1))
+                (&tex.view, tex.width.max(1), tex.height.max(1))
             } else if let Some(ft) = fallback_target {
                 let rt = self.backdrop_target_ref(ft);
-                (&rt.view, &rt.sampler, rt.width.max(1), rt.height.max(1))
+                (&rt.view, rt.width.max(1), rt.height.max(1))
             } else {
                 return false;
             }
         } else if let Some(ft) = fallback_target {
             let rt = self.backdrop_target_ref(ft);
-            (&rt.view, &rt.sampler, rt.width.max(1), rt.height.max(1))
+            (&rt.view, rt.width.max(1), rt.height.max(1))
         } else {
             return false;
         };
 
         let blur = self.backdrop_blur.as_ref().unwrap();
+        let sigma = 0.55 + self.backdrop_blur_strength * 2.65;
+        let h_uniform = GaussPassUniform {
+            dir_and_sigma: [1.0 / BACKDROP_BLUR_W as f32, 0.0, sigma, 0.0],
+        };
+        let v_uniform = GaussPassUniform {
+            dir_and_sigma: [0.0, 1.0 / BACKDROP_BLUR_H as f32, sigma, 0.0],
+        };
+        self.queue
+            .write_buffer(&blur.h_uniform_buf, 0, bytemuck::bytes_of(&h_uniform));
+        self.queue
+            .write_buffer(&blur.v_uniform_buf, 0, bytemuck::bytes_of(&v_uniform));
+
+        // 2-iteration separable 13-tap Gaussian blur on 320x180 ping-pong targets
+        blur.run_gauss_pass(&self.device, encoder, src_view, &blur.ping_view, &blur.h_uniform_buf);
+        blur.run_gauss_pass(&self.device, encoder, &blur.ping_view, &blur.pong_view, &blur.v_uniform_buf);
+        blur.run_gauss_pass(&self.device, encoder, &blur.pong_view, &blur.ping_view, &blur.h_uniform_buf);
+        blur.run_gauss_pass(&self.device, encoder, &blur.ping_view, &blur.pong_view, &blur.v_uniform_buf);
+
         let surf_aspect = sw as f32 / sh as f32;
         let tex_aspect = tw as f32 / th as f32;
         let (uv_scale, uv_offset) = if surf_aspect < tex_aspect {
@@ -888,7 +2017,7 @@ impl Renderer {
             ([1.0, sy], [0.0, (1.0 - sy) * 0.5])
         };
 
-        let uniform = BackdropBlurUniform {
+        let present_uniform = BackdropPresentUniform {
             uv_scale,
             uv_offset,
             viewport_uv: [
@@ -897,34 +2026,36 @@ impl Renderer {
                 (vp.x + vp.w) as f32 / sw as f32,
                 (vp.y + vp.h) as f32 / sh as f32,
             ],
-            blur_radius: [0.024, 0.024 * tex_aspect],
-            dim_and_pad: [0.52, 0.0],
+            dim_and_pad: [0.56, 0.0, 0.0, 0.0],
         };
-        self.queue
-            .write_buffer(&blur.uniform_buf, 0, bytemuck::bytes_of(&uniform));
+        self.queue.write_buffer(
+            &blur.present_uniform_buf,
+            0,
+            bytemuck::bytes_of(&present_uniform),
+        );
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("siglus-backdrop-blur-bg"),
-            layout: &blur.bind_group_layout,
+        let present_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("siglus-backdrop-present-bg"),
+            layout: &blur.present_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(src_view),
+                    resource: wgpu::BindingResource::TextureView(&blur.pong_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(src_sampler),
+                    resource: wgpu::BindingResource::Sampler(&blur.linear_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: blur.uniform_buf.as_entire_binding(),
+                    resource: blur.present_uniform_buf.as_entire_binding(),
                 },
             ],
         });
 
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             multiview_mask: None,
-            label: Some("siglus-backdrop-blur-pass"),
+            label: Some("siglus-backdrop-present-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 depth_slice: None,
                 view: color_view,
@@ -938,8 +2069,8 @@ impl Renderer {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        rp.set_pipeline(&blur.pipeline);
-        rp.set_bind_group(0, &bind_group, &[]);
+        rp.set_pipeline(&blur.present_pipeline);
+        rp.set_bind_group(0, &present_bg, &[]);
         rp.draw(0..3, 0..1);
         true
     }
@@ -947,13 +2078,14 @@ impl Renderer {
 """
     txt = txt + "\n" + backdrop_impl
     rmod.write_text(txt, encoding="utf-8")
-    print("[patch] Added blurred VN background letterbox backdrop to render/mod.rs")
+    print("[patch] Added multi-pass separable Gaussian backdrop blur to render/mod.rs")
 
 
 if __name__ == "__main__":
     patch_gradle()
     patch_wgpu_android_limits()
     patch_android_last_error()
-    patch_orientation_picker()
+    patch_orientation_blur_and_reader_menu()
     patch_background_pause()
+    patch_reader_overlay_rust()
     patch_blurred_backdrop()

@@ -1,0 +1,214 @@
+name: Build Full SiglusEngine Android APK (siglus_rs)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      siglus_ref:
+        description: 'Upstream xmoezzz/siglus_rs branch or tag to build'
+        required: false
+        default: 'main'
+        type: string
+      publish_release:
+        description: 'Publish signed APK directly to the GitHub Releases tab'
+        required: false
+        default: true
+        type: boolean
+      release_prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  SIGLUS_NDK_VERSION: "26.3.11579264"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build-siglus-android:
+    name: Build Signed siglus_rs APK (arm64-v8a)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository (with persistent keystore)
+        uses: actions/checkout@v4
+
+      - name: Verify persistent keystore and patch script
+        run: |
+          test -f "app/debug.keystore" || { echo "ERROR: app/debug.keystore not found"; exit 1; }
+          test -f "scripts/patch_siglus_android.py" || { echo "ERROR: scripts/patch_siglus_android.py not found"; exit 1; }
+
+      - name: Cache Android NDK ${{ env.SIGLUS_NDK_VERSION }}
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/${{ env.SIGLUS_NDK_VERSION }}
+          key: android-ndk-${{ env.SIGLUS_NDK_VERSION }}-linux-x64
+
+      - name: Ensure Android SDK, NDK, and CMake components exist
+        run: |
+          set -euo pipefail
+          MISSING_PKGS=()
+          [[ -d "$ANDROID_HOME/platforms/android-36" ]] || MISSING_PKGS+=("platforms;android-36")
+          [[ -d "$ANDROID_HOME/build-tools/35.0.0" ]]   || MISSING_PKGS+=("build-tools;35.0.0")
+          [[ -d "$ANDROID_HOME/build-tools/34.0.0" ]]   || MISSING_PKGS+=("build-tools;34.0.0")
+          [[ -d "$ANDROID_HOME/ndk/${SIGLUS_NDK_VERSION}" ]] || MISSING_PKGS+=("ndk;${SIGLUS_NDK_VERSION}")
+          if ! compgen -G "$ANDROID_HOME/cmake/3.*" > /dev/null; then
+            MISSING_PKGS+=("cmake;3.22.1")
+          fi
+
+          if (( ${#MISSING_PKGS[@]} > 0 )); then
+            echo "Installing missing Android SDK components: ${MISSING_PKGS[*]}"
+            SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)
+            if [ -z "$SDKMANAGER" ]; then
+              echo "ERROR: sdkmanager not found under $ANDROID_HOME/cmdline-tools"
+              exit 1
+            fi
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" --install "${MISSING_PKGS[@]}"
+          else
+            echo "All required Android SDK, NDK (${SIGLUS_NDK_VERSION}), and CMake 3.x components are ready."
+          fi
+
+      - name: Clone upstream xmoezzz/siglus_rs
+        run: |
+          REF="${{ inputs.siglus_ref || 'main' }}"
+          rm -rf siglus_rs
+          git clone --depth 1 --branch "$REF" https://github.com/xmoezzz/siglus_rs.git siglus_rs
+          git -C siglus_rs log -1 --oneline
+
+      - name: Apply Android compatibility, feature, and build-speed patches
+        run: python3 scripts/patch_siglus_android.py
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
+          cache-cleanup: never
+
+      - name: Set up Rust (stable) + Android arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install prebuilt cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: siglus_rs
+          key: android-arm64-ndk-${{ env.SIGLUS_NDK_VERSION }}-api28
+          cache-on-failure: true
+
+      - name: Build siglus_rs Android Release APK (arm64-v8a)
+        env:
+          ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/${{ env.SIGLUS_NDK_VERSION }}
+          ANDROID_NDK_ROOT: /usr/local/lib/android/sdk/ndk/${{ env.SIGLUS_NDK_VERSION }}
+          ANDROID_NDK: /usr/local/lib/android/sdk/ndk/${{ env.SIGLUS_NDK_VERSION }}
+          VARIANT: release
+          ABIS: "arm64-v8a"
+          ANDROID_PLATFORM: "28"
+        run: |
+          set -euo pipefail
+          cd siglus_rs
+          chmod +x platform/scripts/package_android_apk.sh
+          ./platform/scripts/package_android_apk.sh
+
+          SO_FILE="platform/android/app/src/main/jniLibs/arm64-v8a/libsiglus.so"
+          test -f "${SO_FILE}" || { echo "ERROR: ${SO_FILE} missing"; exit 1; }
+          if [[ -f "platform/android/app/src/main/jniLibs/arm64-v8a/libgame_launcher.so" ]]; then
+            echo "ERROR: Duplicate libgame_launcher.so still present in jniLibs"
+            exit 1
+          fi
+
+          LLVM_NM="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          if [[ -x "${LLVM_NM}" ]]; then
+            DYNSYMS="$("${LLVM_NM}" -gD "${SO_FILE}")"
+            for sym in siglus_android_create siglus_android_last_error siglus_android_set_paused game_probe_json; do
+              grep -q " ${sym}$" <<< "${DYNSYMS}" || {
+                echo "ERROR: Missing exported FFI symbol '${sym}' in ${SO_FILE}"
+                exit 1
+              }
+            done
+            echo "Verified required FFI symbols in ${SO_FILE}"
+          fi
+
+      - name: Zipalign and sign APK with persistent keystore
+        id: apk
+        run: |
+          set -euo pipefail
+          VERSION_TAG="v20.0.${GITHUB_RUN_NUMBER}"
+          APK_NAME="GinharuSiglusPlayer-${VERSION_TAG}-arm64.apk"
+          mkdir -p release_assets
+
+          UNSIGNED_APK="$(
+            {
+              find siglus_rs/platform/android -type f -name 'app-release-unsigned.apk'
+              find siglus_rs/platform/android -type f -name 'app-release.apk'
+              find siglus_rs/platform/android -type f -path '*/build/outputs/apk/release/*.apk'
+              find siglus_rs/platform/android -type f -name '*.apk'
+            } | awk '!seen[$0]++' | head -n 1
+          )"
+          echo "Found built APK: ${UNSIGNED_APK}"
+          test -n "${UNSIGNED_APK}"
+
+          ALIGNED_APK="$RUNNER_TEMP/app-aligned.apk"
+          SIGNED_APK="release_assets/${APK_NAME}"
+
+          "${ANDROID_HOME}/build-tools/34.0.0/zipalign" -f -p 4 \
+            "${UNSIGNED_APK}" \
+            "${ALIGNED_APK}"
+
+          "${ANDROID_HOME}/build-tools/34.0.0/apksigner" sign \
+            --ks "app/debug.keystore" \
+            --ks-key-alias "androiddebugkey" \
+            --ks-pass "pass:android" \
+            --key-pass "pass:android" \
+            --out "${SIGNED_APK}" \
+            "${ALIGNED_APK}"
+
+          "${ANDROID_HOME}/build-tools/34.0.0/apksigner" verify \
+            --verbose \
+            --print-certs \
+            "${SIGNED_APK}"
+
+          SIGLUS_SHA="$(git -C siglus_rs rev-parse --short HEAD)"
+          echo "version_tag=${VERSION_TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_path=${SIGNED_APK}" >> "$GITHUB_OUTPUT"
+          echo "siglus_sha=${SIGLUS_SHA}" >> "$GITHUB_OUTPUT"
+          ls -lh "${SIGNED_APK}"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GinharuSiglusPlayer-build-${{ github.run_number }}
+          path: ${{ steps.apk.outputs.apk_path }}
+
+      - name: Publish signed APK directly to Releases tab
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.apk.outputs.version_tag }}
+          name: "GinharuSiglusPlayer ${{ steps.apk.outputs.version_tag }}"
+          body: |
+            Full SiglusEngine Android build #${{ github.run_number }} compiled from `xmoezzz/siglus_rs` (`${{ steps.apk.outputs.siglus_sha }}`).
+            - Mobile-safe `wgpu::Limits` patch for Android Vulkan/GLES GPUs
+            - On-screen Engine Startup Error dialog showing exact Rust/JNI error if initialization fails
+            - Signed with persistent keystore (`versionCode = 2000 + run_number`) for in-place APK upgrades.
+          files: ${{ steps.apk.outputs.apk_path }}
+          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.release_prerelease }}
+          generate_release_notes: true

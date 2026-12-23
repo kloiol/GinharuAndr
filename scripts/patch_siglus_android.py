@@ -32,8 +32,8 @@ def _detect_preinstalled_cmake_3x() -> str | None:
 
 def patch_gradle():
     run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
-    ver_code = 2000 + run_num
-    ver_name = f"20.0.{run_num}"
+    ver_code = 2100 + run_num
+    ver_name = f"21.0.{run_num}"
     ndk_ver = os.environ.get("SIGLUS_NDK_VERSION", "26.3.11579264").strip() or "26.3.11579264"
 
     settings = Path("siglus_rs/platform/android/settings.gradle.kts")
@@ -3100,6 +3100,432 @@ Java_com_chino_siglus_NativeSiglus_imePreedit(JNIEnv* env, jclass, jlong handle,
             print("[patch] Wired Android Soft Keyboard IME bridge into SiglusGameActivity.java")
 
 
+def patch_capture_gallery_save():
+    """V21: Fix in-game camera/capture saving & gallery loading on Android (Gin'iro, Haruka).
+
+    Fixes:
+    1. SAVE_CAPTURE_BUFFER_TO_FILE, LOAD_FLAG_FROM_CAPTURE_FILE, and
+       CAPTURE_AND_SAVE_BUFFER_TO_PNG now write/read in save_dir (savedata/)
+       like Windows SiglusEngine (matching SYSTEM.CHECK_FILE_EXIST_SAVE_DIR
+       and OBJECT.CREATE_FROM_CAPTURE_FILE), with fallback to project_dir on reads.
+    2. write_rgba_png now encodes .jpg/.jpeg via RGB8, .bmp via top-down BMP,
+       and .png / unknown / empty extensions via explicit PNG instead of failing
+       silently on Rgba8->JPEG or missing extension.
+    3. Invalidates ImageManager cache after writing and before loading capture
+       files so overwritten gallery slots refresh immediately.
+    4. Normalizes Windows backslashes (\ -> /) in stage.rs resolve_capture_file_path
+       and file.rs resolve_text_file_path so subdirectory paths work on Android/Linux.
+    5. Parses optional (disp, x, y) arguments in OBJECT.CREATE_FROM_CAPTURE_FILE
+       and supports both named and positional flag/str arguments in capture sidecars.
+    """
+    # --- 1. Patch syscom.rs ---
+    syscom_p = Path("siglus_rs/crates/siglus_scene_vm/src/runtime/forms/syscom.rs")
+    if syscom_p.exists():
+        stxt = syscom_p.read_text(encoding="utf-8")
+        if "fn resolve_capture_save_path(" not in stxt:
+            # 1a. Patch write_rgba_png to handle jpg/jpeg, bmp, png, and unknown/empty extensions
+            old_write = """fn write_rgba_png(path: &Path, img: &RgbaImage) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let Some(buf) = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()) else {
+        anyhow::bail!("invalid rgba buffer for {}x{} image", img.width, img.height);
+    };
+    buf.save(path)?;
+    mark_game_file_written(path);
+    Ok(())
+}"""
+            new_write = """fn build_capture_file_name(file_name: &str, extension: &str) -> String {
+    let mut name = file_name.trim().to_string();
+    let ext = extension.trim().trim_start_matches('.');
+    if !ext.is_empty()
+        && !name
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{}", ext.to_ascii_lowercase()))
+    {
+        name.push('.');
+        name.push_str(ext);
+    }
+    name
+}
+
+fn resolve_capture_save_path(project_dir: &Path, raw: &str) -> PathBuf {
+    let norm = raw.replace('\\\\', "/");
+    let trimmed = norm.trim_start_matches("./");
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("savedata/") || lower == "savedata" {
+        return project_dir.join(p);
+    }
+    save_dir(project_dir).join(p)
+}
+
+fn write_rgba_png(path: &Path, img: &RgbaImage) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "bmp" {
+        write_rgba_bmp_top_down(path, img)?;
+        mark_game_file_written(path);
+        return Ok(());
+    }
+    let Some(buf) = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()) else {
+        anyhow::bail!("invalid rgba buffer for {}x{} image", img.width, img.height);
+    };
+    if ext == "jpg" || ext == "jpeg" {
+        image::DynamicImage::ImageRgba8(buf)
+            .to_rgb8()
+            .save_with_format(path, image::ImageFormat::Jpeg)?;
+    } else {
+        buf.save_with_format(path, image::ImageFormat::Png)?;
+    }
+    mark_game_file_written(path);
+    Ok(())
+}"""
+            assert old_write in stxt, "write_rgba_png anchor not found in syscom.rs"
+            stxt = stxt.replace(old_write, new_write, 1)
+
+            # 1b. Support both named and positional args in capture flag sidecars
+            old_sidecar_helpers = """fn named_element(params: &[Value], id: i32) -> Option<Vec<i32>> {
+    params.iter().find_map(|v| match v {
+        Value::NamedArg { id: nid, value } if *nid == id => match value.as_ref() {
+            Value::Element(chain) => Some(chain.clone()),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn save_capture_flags_sidecar(ctx: &CommandContext, image_path: &Path, params: &[Value]) {
+    let Some(flag_chain) = named_element(params, 2) else {
+        return;
+    };
+    let Some(flag_form) = flag_chain.first().copied() else {
+        return;
+    };
+    let flag_index = named_i64(params, 3, 0).max(0) as usize;
+    let flag_cnt = named_i64(params, 4, 0).max(0) as usize;
+    let str_chain = named_element(params, 5);
+    let str_index = named_i64(params, 6, 0).max(0) as usize;
+    let str_cnt = named_i64(params, 7, 0).max(0) as usize;"""
+            new_sidecar_helpers = """fn named_element(params: &[Value], id: i32) -> Option<Vec<i32>> {
+    params.iter().find_map(|v| match v {
+        Value::NamedArg { id: nid, value } if *nid == id => match value.as_ref() {
+            Value::Element(chain) => Some(chain.clone()),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn capture_param_element(params: &[Value], id: i32) -> Option<Vec<i32>> {
+    if let Some(chain) = named_element(params, id) {
+        return Some(chain);
+    }
+    match params.get(id as usize) {
+        Some(Value::Element(chain)) => Some(chain.clone()),
+        _ => None,
+    }
+}
+
+fn capture_param_i64(params: &[Value], id: i32, default: i64) -> i64 {
+    if let Some(v) = params.iter().find_map(|v| match v {
+        Value::NamedArg { id: nid, value } if *nid == id => value.as_i64(),
+        _ => None,
+    }) {
+        return v;
+    }
+    match params.get(id as usize) {
+        Some(Value::NamedArg { .. }) | None => default,
+        Some(v) => v.as_i64().unwrap_or(default),
+    }
+}
+
+fn save_capture_flags_sidecar(ctx: &CommandContext, image_path: &Path, params: &[Value]) {
+    let Some(flag_chain) = capture_param_element(params, 2) else {
+        return;
+    };
+    let Some(flag_form) = flag_chain.first().copied() else {
+        return;
+    };
+    let flag_index = capture_param_i64(params, 3, 0).max(0) as usize;
+    let flag_cnt = capture_param_i64(params, 4, 0).max(0) as usize;
+    let str_chain = capture_param_element(params, 5);
+    let str_index = capture_param_i64(params, 6, 0).max(0) as usize;
+    let str_cnt = capture_param_i64(params, 7, 0).max(0) as usize;"""
+            assert old_sidecar_helpers in stxt, "save_capture_flags_sidecar anchor not found in syscom.rs"
+            stxt = stxt.replace(old_sidecar_helpers, new_sidecar_helpers, 1)
+
+            old_load_sidecar = """    if let Some(flag_chain) = named_element(params, 2)
+        && let Some(flag_form) = flag_chain.first().copied()
+    {
+        let flag_index = named_i64(params, 3, 0).max(0) as usize;
+        let flag_cnt = named_i64(params, 4, 0).max(0) as usize;"""
+            new_load_sidecar = """    if let Some(flag_chain) = capture_param_element(params, 2)
+        && let Some(flag_form) = flag_chain.first().copied()
+    {
+        let flag_index = capture_param_i64(params, 3, 0).max(0) as usize;
+        let flag_cnt = capture_param_i64(params, 4, 0).max(0) as usize;"""
+            assert old_load_sidecar in stxt, "load_capture_flags_sidecar flag anchor not found in syscom.rs"
+            stxt = stxt.replace(old_load_sidecar, new_load_sidecar, 1)
+
+            old_load_str = """    if let Some(str_chain) = named_element(params, 5)
+        && let Some(str_form) = str_chain.first().copied()
+    {
+        let str_index = named_i64(params, 6, 0).max(0) as usize;
+        let str_cnt = named_i64(params, 7, 0).max(0) as usize;"""
+            new_load_str = """    if let Some(str_chain) = capture_param_element(params, 5)
+        && let Some(str_form) = str_chain.first().copied()
+    {
+        let str_index = capture_param_i64(params, 6, 0).max(0) as usize;
+        let str_cnt = capture_param_i64(params, 7, 0).max(0) as usize;"""
+            assert old_load_str in stxt, "load_capture_flags_sidecar str anchor not found in syscom.rs"
+            stxt = stxt.replace(old_load_str, new_load_str, 1)
+
+            # 1c. Patch SAVE_CAPTURE_BUFFER_TO_FILE, LOAD_FLAG_FROM_CAPTURE_FILE, CAPTURE_AND_SAVE_BUFFER_TO_PNG
+            old_ops = """        SAVE_CAPTURE_BUFFER_TO_FILE => {
+            let file_name = params.first().and_then(|v| v.as_str()).unwrap_or("");
+            let extension = params.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            let mut name = file_name.to_string();
+            if !extension.is_empty()
+                && !name
+                    .to_ascii_lowercase()
+                    .ends_with(&format!(".{}", extension.to_ascii_lowercase()))
+            {
+                name.push('.');
+                name.push_str(extension);
+            }
+            let path = join_game_path(&ctx.project_dir, &name);
+            if ctx.globals.syscom.capture_buffer.is_none() {
+                let mut img = ctx.capture_frame_rgba()?;
+                if let Some((w, h)) = ctx.globals.syscom.capture_size {
+                    img = resize_rgba(&img, w, h);
+                }
+                ctx.globals.syscom.capture_buffer = Some(img);
+            }
+            if let Some(img) = ctx.globals.syscom.capture_buffer.as_ref() {
+                write_rgba_png(&path, img);
+                save_capture_flags_sidecar(ctx, &path, params);
+                ctx.push(Value::Int(1));
+            } else {
+                ctx.push(Value::Int(0));
+            }
+            return Ok(true);
+        }
+        LOAD_FLAG_FROM_CAPTURE_FILE => {
+            let file_name = params.first().and_then(|v| v.as_str()).unwrap_or("");
+            let extension = params.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            let mut name = file_name.to_string();
+            if !extension.is_empty()
+                && !name
+                    .to_ascii_lowercase()
+                    .ends_with(&format!(".{}", extension.to_ascii_lowercase()))
+            {
+                name.push('.');
+                name.push_str(extension);
+            }
+            let path = join_game_path(&ctx.project_dir, &name);
+            let ok = load_capture_flags_sidecar(ctx, &path, params);
+            ctx.push(Value::Int(if ok { 1 } else { 0 }));
+            return Ok(true);
+        }
+        CAPTURE_AND_SAVE_BUFFER_TO_PNG => {
+            let file_name = params.get(2).and_then(|v| v.as_str()).unwrap_or("");
+            let path = join_game_path(&ctx.project_dir, file_name);
+            let mut img = ctx.capture_frame_rgba()?;
+            if let Some((w, h)) = ctx.globals.syscom.capture_size {
+                img = resize_rgba(&img, w, h);
+            }
+            write_rgba_png(&path, &img);
+        }"""
+            new_ops = """        SAVE_CAPTURE_BUFFER_TO_FILE => {
+            let file_name = params.first().and_then(|v| v.as_str()).unwrap_or("");
+            let extension = params.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            let name = build_capture_file_name(file_name, extension);
+            let path = resolve_capture_save_path(&ctx.project_dir, &name);
+            if ctx.globals.syscom.capture_buffer.is_none() {
+                let mut img = ctx.capture_frame_rgba()?;
+                if let Some((w, h)) = ctx.globals.syscom.capture_size {
+                    img = resize_rgba(&img, w, h);
+                }
+                ctx.globals.syscom.capture_buffer = Some(img);
+            }
+            if let Some(img) = ctx.globals.syscom.capture_buffer.clone() {
+                match write_rgba_png_opaque(&path, &img) {
+                    Ok(()) => {
+                        ctx.images.invalidate_file(&path);
+                        save_capture_flags_sidecar(ctx, &path, params);
+                        ctx.push(Value::Int(1));
+                    }
+                    Err(err) => {
+                        log::error!(
+                            "SYSCOM.SAVE_CAPTURE_BUFFER_TO_FILE failed to write {}: {err:#}",
+                            path.display()
+                        );
+                        ctx.push(Value::Int(0));
+                    }
+                }
+            } else {
+                ctx.push(Value::Int(0));
+            }
+            return Ok(true);
+        }
+        LOAD_FLAG_FROM_CAPTURE_FILE => {
+            let file_name = params.first().and_then(|v| v.as_str()).unwrap_or("");
+            let extension = params.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            let name = build_capture_file_name(file_name, extension);
+            let save_path = resolve_capture_save_path(&ctx.project_dir, &name);
+            let mut ok = load_capture_flags_sidecar(ctx, &save_path, params);
+            if !ok {
+                let fallback_path = join_game_path(&ctx.project_dir, &name);
+                if fallback_path != save_path {
+                    ok = load_capture_flags_sidecar(ctx, &fallback_path, params);
+                }
+            }
+            ctx.push(Value::Int(if ok { 1 } else { 0 }));
+            return Ok(true);
+        }
+        CAPTURE_AND_SAVE_BUFFER_TO_PNG => {
+            let w_arg = p_i64(params, 0);
+            let h_arg = p_i64(params, 1);
+            let file_name = params.get(2).and_then(|v| v.as_str()).unwrap_or("");
+            let name = if Path::new(&file_name.replace('\\\\', "/")).extension().is_none()
+                && !file_name.trim().is_empty()
+            {
+                build_capture_file_name(file_name, "png")
+            } else {
+                file_name.trim().to_string()
+            };
+            let path = resolve_capture_save_path(&ctx.project_dir, &name);
+            let mut img = ctx.capture_frame_rgba()?;
+            let target_size = if w_arg > 0 && h_arg > 0 {
+                Some((w_arg as u32, h_arg as u32))
+            } else {
+                ctx.globals.syscom.capture_size
+            };
+            if let Some((w, h)) = target_size {
+                img = resize_rgba(&img, w, h);
+            }
+            if let Err(err) = write_rgba_png_opaque(&path, &img) {
+                log::error!(
+                    "SYSCOM.CAPTURE_AND_SAVE_BUFFER_TO_PNG failed to write {}: {err:#}",
+                    path.display()
+                );
+            } else {
+                ctx.images.invalidate_file(&path);
+            }
+        }"""
+            assert old_ops in stxt, "capture ops anchor not found in syscom.rs"
+            stxt = stxt.replace(old_ops, new_ops, 1)
+            syscom_p.write_text(stxt, encoding="utf-8")
+            print("[patch] Fixed capture saving (save_dir, JPEG/BMP/PNG encoding, cache invalidation) in syscom.rs")
+
+    # --- 2. Patch stage.rs ---
+    stage_p = Path("siglus_rs/crates/siglus_scene_vm/src/runtime/forms/stage.rs")
+    if stage_p.exists():
+        stgt = stage_p.read_text(encoding="utf-8")
+        if "let norm_raw = raw.replace('\\\\', \"/\");" not in stgt:
+            old_resolve = """pub(crate) fn resolve_capture_file_path(
+    project_dir: &Path,
+    append_dir: &str,
+    raw: &str,
+) -> Option<PathBuf> {
+    let raw_path = Path::new(raw);
+    let mut candidates = Vec::new();
+    if raw_path.is_absolute() {
+        candidates.push(raw_path.to_path_buf());
+    } else {
+        candidates.push(project_dir.join(raw_path));
+        candidates.push(project_dir.join("savedata").join(raw_path));
+        candidates.push(project_dir.join("save").join(raw_path));
+        candidates.push(project_dir.join("dat").join(raw_path));
+        if !append_dir.is_empty() {
+            let append = Path::new(append_dir);
+            if append.is_absolute() {
+                candidates.push(append.join(raw_path));
+            } else {
+                candidates.push(project_dir.join(append).join(raw_path));
+            }
+        }
+    }"""
+            new_resolve = """pub(crate) fn resolve_capture_file_path(
+    project_dir: &Path,
+    append_dir: &str,
+    raw: &str,
+) -> Option<PathBuf> {
+    let norm_raw = raw.replace('\\\\', "/");
+    let raw_path = Path::new(norm_raw.trim_start_matches("./"));
+    let mut candidates = Vec::new();
+    if raw_path.is_absolute() {
+        candidates.push(raw_path.to_path_buf());
+    } else {
+        candidates.push(crate::original_save::save_dir(project_dir).join(raw_path));
+        candidates.push(project_dir.join(raw_path));
+        candidates.push(project_dir.join("savedata").join(raw_path));
+        candidates.push(project_dir.join("save").join(raw_path));
+        candidates.push(project_dir.join("dat").join(raw_path));
+        if !append_dir.is_empty() {
+            let norm_append = append_dir.replace('\\\\', "/");
+            let append = Path::new(&norm_append);
+            if append.is_absolute() {
+                candidates.push(append.join(raw_path));
+            } else {
+                candidates.push(project_dir.join(append).join(raw_path));
+            }
+        }
+    }"""
+            assert old_resolve in stgt, "resolve_capture_file_path anchor not found in stage.rs"
+            stgt = stgt.replace(old_resolve, new_resolve, 1)
+
+            old_create = """        obj.movie.reset();
+        obj.init_param_like();
+        let img_id = if let Some(path) = path_opt {
+            match ctx.images.load_file(&path, 0) {"""
+            new_create = """        obj.movie.reset();
+        obj.init_param_like();
+        let (disp_i, cap_pos) = parse_thumb_object_create_params(al_id, &pos);
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_disp, if disp_i != 0 { 1 } else { 0 });
+        if let Some((x, y)) = cap_pos {
+            if ctx.ids.obj_x != 0 {
+                obj.set_int_prop(&ctx.ids, ctx.ids.obj_x, x);
+            }
+            if ctx.ids.obj_y != 0 {
+                obj.set_int_prop(&ctx.ids, ctx.ids.obj_y, y);
+            }
+        }
+        let img_id = if let Some(path) = path_opt {
+            ctx.images.invalidate_file(&path);
+            match ctx.images.load_file(&path, 0) {"""
+            assert old_create in stgt, "OBJECT_CREATE_FROM_CAPTURE_FILE anchor not found in stage.rs"
+            stgt = stgt.replace(old_create, new_create, 1)
+            stage_p.write_text(stgt, encoding="utf-8")
+            print("[patch] Fixed capture file path normalization, disp/xy args, and cache invalidation in stage.rs")
+
+    # --- 3. Patch file.rs ---
+    file_p = Path("siglus_rs/crates/siglus_scene_vm/src/runtime/forms/file.rs")
+    if file_p.exists():
+        ftxt = file_p.read_text(encoding="utf-8")
+        if "let norm_raw = raw.replace('\\\\', \"/\");" not in ftxt:
+            old_file_resolve = """fn resolve_text_file_path(project_dir: &Path, append_dir: &str, raw: &str) -> Option<PathBuf> {
+    let raw_path = Path::new(raw);"""
+            new_file_resolve = """fn resolve_text_file_path(project_dir: &Path, append_dir: &str, raw: &str) -> Option<PathBuf> {
+    let norm_raw = raw.replace('\\\\', "/");
+    let raw_path = Path::new(norm_raw.trim_start_matches("./"));"""
+            if old_file_resolve in ftxt:
+                ftxt = ftxt.replace(old_file_resolve, new_file_resolve, 1)
+                file_p.write_text(ftxt, encoding="utf-8")
+                print("[patch] Normalized Windows backslashes in file.rs resolve_text_file_path")
+
+
+
 if __name__ == "__main__":
     patch_gradle()
     patch_android_build_speed()
@@ -3111,3 +3537,4 @@ if __name__ == "__main__":
     patch_blurred_backdrop()
     patch_github_self_updater()
     patch_soft_keyboard_ime()
+    patch_capture_gallery_save()
